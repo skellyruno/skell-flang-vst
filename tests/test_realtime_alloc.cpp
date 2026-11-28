@@ -37,6 +37,7 @@ int main(){
     for(int mode=0;mode<8;++mode) {
         if(mode==0||mode==6)continue;
         for(int i=0;i<20000;++i) {
+            if(i%4096==0)bank.resetMode(mode);
             // Stress jumps every 97 samples, extreme feedback signs and
             // arbitrary mode-specific macros under sustained signal.
             if((i%97)==0) {

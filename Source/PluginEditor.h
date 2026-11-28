@@ -109,6 +109,9 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerLink,syncLink;
     juce::TextButton preset{"INIT"}, settings{""}, skull{""};
     float headerLevel=0.f;
+    double lastMeterTick=0.;
+    std::array<float,64> scopeFrame{};
+    int shownCpuTenths=-1,shownBpmTenths=-1,shownPitchTenths=-1;
     bool shownPower=true;
     int theme=0;
     int shownMode=-1;

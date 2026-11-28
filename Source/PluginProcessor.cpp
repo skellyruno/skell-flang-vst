@@ -182,15 +182,26 @@ void SkellFlangAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,juc
     std::array<skellflang::Controls,5> layerControls{};
     bool anyLayerTarget=false,allSettled=true;
     int soloIndex=-1,enabledCount=0;
+    std::array<size_t,5> genericLayers{};
+    size_t genericCount=0;
     for(size_t k=0;k<layerModes.size();++k) {
         const bool enabled=layered&&raw(layerParameterIDs[k])>.5f;
         layerGains[k].setTargetValue(enabled?1.f:0.f);
         if(enabled){anyLayerTarget=true;soloIndex=int(k);++enabledCount;}
         allSettled=allSettled&&!layerGains[k].isSmoothing();
-        if(layered&&(enabled||layerGains[k].getCurrentValue()>0.f)&&layerModes[k]!=0&&layerModes[k]!=6)
+        if(layered&&(enabled||layerGains[k].getCurrentValue()>0.f)&&layerModes[k]!=0&&layerModes[k]!=6) {
             layerControls[k]=settings(layerModes[k]);
+            controlSmoothers[size_t(layerModes[k])].beginConstantBlock();
+            if(enabled)genericLayers[genericCount++]=k;
+        }
     }
     const bool settledSolo=layered&&allSettled&&enabledCount==1;
+    const bool settledStack=layered&&allSettled&&enabledCount>1;
+    const float settledSum=float(enabledCount);
+    const float settledClassic=settledStack&&layerGains[0].getCurrentValue()>0.f?1.f/settledSum:0.f;
+#if defined(SKELLFLANG_RAW_ENGINE)
+    const float settledNative=settledStack&&layerGains[2].getCurrentValue()>0.f?1.f/settledSum:0.f;
+#endif
     // Host automation can temporarily toggle all five switches off within
     // a block: process the focused mode instead of emitting an abrupt silence.
     const int fallbackLayer=std::find(layerModes.begin(),layerModes.end(),active)
@@ -276,11 +287,29 @@ void SkellFlangAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,juc
             else if(mode==6)nativeFraction=1.f;
 #endif
             else {
-                auto controls=controlSmoothers[size_t(mode)].next(layerControls[k]);
+                auto controls=controlSmoothers[size_t(mode)].nextConstantBlock(layerControls[k]);
                 controls.pitch=pitchTracker.pitch();controls.confidence=pitchTracker.conf();
                 wet=engines.process(mode,a,b,controls);
                 if(mode!=4)wet=skellflang::stereoCrossfeed(wet[0],wet[1],cross);
             }
+            morphMix.getNextValue();
+        } else if(settledStack) {
+            // Steady-state stack: all enabled weights are exactly one, and
+            // inactive weights are zero. Keep identical accumulation order
+            // and normalization without five ramps/branches per sample.
+            classicFraction=settledClassic;
+#if defined(SKELLFLANG_RAW_ENGINE)
+            nativeFraction=settledNative;
+#endif
+            for(size_t j=0;j<genericCount;++j) {
+                const auto k=genericLayers[j];const int mode=layerModes[k];
+                auto controls=controlSmoothers[size_t(mode)].nextConstantBlock(layerControls[k]);
+                controls.pitch=pitchTracker.pitch();controls.confidence=pitchTracker.conf();
+                auto effect=engines.process(mode,a,b,controls);
+                if(mode!=4)effect=skellflang::stereoCrossfeed(effect[0],effect[1],cross);
+                wet[0]+=effect[0];wet[1]+=effect[1];
+            }
+            wet[0]/=settledSum;wet[1]/=settledSum;
             morphMix.getNextValue();
         } else if(layered) {
             float sum=0.f;
@@ -296,7 +325,7 @@ void SkellFlangAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,juc
 #if defined(SKELLFLANG_RAW_ENGINE)
                 if(mode==6){nativeFraction=gain;sum+=gain;continue;}
 #endif
-                auto controls=controlSmoothers[size_t(mode)].next(layerControls[k]);
+                auto controls=controlSmoothers[size_t(mode)].nextConstantBlock(layerControls[k]);
                 controls.pitch=pitchTracker.pitch();
                 controls.confidence=pitchTracker.conf();
                 auto effect=engines.process(mode,a,b,controls);

@@ -45,6 +45,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Quick4 native UI test failed (exit $LASTEXITCODE)" }
           & $test.FullName --full --output build/ui-smoke-full
           if ($LASTEXITCODE -ne 0) { throw "Full 76-scene native UI and host test failed (exit $LASTEXITCODE)" }
+          & $test.FullName --live --output build/ui-smoke-live
+          if ($LASTEXITCODE -ne 0) { throw "Live animation and host scale validation failed (exit $LASTEXITCODE)" }
       - name: Save real editor renders for layout inspection
         if: always()
         uses: actions/upload-artifact@v6
@@ -53,6 +55,7 @@ jobs:
           path: |
             build/ui-smoke/*.png
             build/ui-smoke-full/*.png
+            build/ui-smoke-live/*.png
           if-no-files-found: ignore
       - name: Verify native Flangus in real host processor
         shell: pwsh

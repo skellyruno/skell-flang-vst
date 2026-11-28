@@ -1557,10 +1557,15 @@ void SkellFlangAudioProcessorEditor::timerCallback() {
     const float peak=std::isfinite(rawPeak)?juce::jlimit(1.0e-6f,4.f,rawPeak):1.0e-6f;
     const float db=20.f*std::log10(peak);
     const float level=juce::jlimit(0.f,1.f,(db+54.f)/54.f);
-    headerLevel+=(level-headerLevel)*(level>headerLevel?.60f:.12f);
-    const juce::String name=processor.parameters.state
-        .getProperty("presetName","INIT").toString();
-    if(preset.getButtonText()!=name)preset.setButtonText(name);
+    // Preserve the nominal 30 Hz response, independent of message-thread
+    // jitter or a temporarily busy host. No meter work on the audio thread.
+    const auto now=juce::Time::getMillisecondCounterHiRes();
+    const double frames=lastMeterTick>0.?juce::jlimit(0.,6.,(now-lastMeterTick)*.03):1.;
+    lastMeterTick=now;
+    const int previousSegments=juce::roundToInt(headerLevel*52.f);
+    const float alpha=float(1.-std::pow(level>headerLevel?.40:.88,frames));
+    headerLevel+=(level-headerLevel)*alpha;
+    if(level==0.f&&headerLevel<1.e-5f)headerLevel=0.f;
     const juce::String worldTip=processor.worldLink.requested()
         ? (processor.worldLink.online()
             ? "SkellWorld connected - "+juce::String(processor.worldLink.peerCount())+" peers"
@@ -1568,12 +1573,31 @@ void SkellFlangAudioProcessorEditor::timerCallback() {
         : "Settings / window size / optional SkellWorld";
     if(settings.getTooltip()!=worldTip)settings.setTooltip(worldTip);
     const float s=getWidth()/float(baseW);
-    repaint(0,juce::roundToInt(50*s),getWidth(),juce::roundToInt(15*s));
-    // Only the waveform changes, not the panel labels and controls.
-    repaint(juce::roundToInt(552*s),juce::roundToInt(162*s),
-            juce::roundToInt(141*s),juce::roundToInt(102*s));
-    repaint(0,juce::roundToInt(479*s),getWidth(),
-            std::max(1,getHeight()-juce::roundToInt(479*s)));
+    const auto invalidate=[&](float x,float y,float w,float h){
+        repaint(juce::Rectangle<float>(x*s,y*s,w*s,h*s).getSmallestIntegerContainer());
+    };
+    if(previousSegments!=juce::roundToInt(headerLevel*52.f))invalidate(0,50,baseW,15);
+    // Snapshot audio history once per UI frame; unrelated repaints reuse it.
+    // Retry next tick when the writer advances during this snapshot.
+    std::array<float,64> nextFrame{};
+    const auto next=processor.meters.scopeNext.load(std::memory_order_acquire);
+    for(unsigned i=0;i<nextFrame.size();++i){
+        const float v=processor.meters.scope[(next+i)%64u].load(std::memory_order_relaxed);
+        nextFrame[i]=std::isfinite(v)?v:0.f;
+    }
+    if(next==processor.meters.scopeNext.load(std::memory_order_acquire)&&nextFrame!=scopeFrame){
+        scopeFrame=nextFrame;invalidate(551,161,143,104);
+    }
+    const auto tenth=[](float x){return juce::roundToInt(10.f*(std::isfinite(x)?juce::jlimit(0.f,9999.f,x):0.f));};
+    const int cpu=tenth(processor.meters.cpu.load(std::memory_order_relaxed));
+    const int bpm=tenth(processor.meters.bpm.load(std::memory_order_relaxed));
+    const int pitch=tenth(processor.meters.pitch.load(std::memory_order_relaxed));
+    if(cpu!=shownCpuTenths||bpm!=shownBpmTenths){
+        shownCpuTenths=cpu;shownBpmTenths=bpm;
+        invalidate(0,478,baseW,baseH-478);
+    }
+    if(pitch!=shownPitchTenths){shownPitchTenths=pitch;if(shownMode==5)invalidate(551,315,145,18);}
+
 }
 void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     const float s=getWidth()/float(baseW);
@@ -1686,10 +1710,8 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
                scope.getRight()-5.f,scope.getCentreY(),.75f);
 
     juce::Path signal;
-    const auto next=processor.meters.scopeNext.load(std::memory_order_acquire);
     for(int i=0;i<64;++i) {
-        const auto index=(next+unsigned(i))%64u;
-        const float value=processor.meters.scope[index].load(std::memory_order_relaxed);
+        const float value=scopeFrame[size_t(i)];
         const float xx=558.f+float(i)*(129.f/63.f);
         const float yy=scope.getCentreY()-std::clamp(value,-1.f,1.f)*40.f;
         if(i==0)signal.startNewSubPath(xx,yy);else signal.lineTo(xx,yy);

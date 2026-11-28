@@ -13,8 +13,22 @@
 #include <vector>
 #include <atomic>
 #include <algorithm>
+#include <fstream>
+#include <iterator>
+#if JUCE_LINUX
+#include <time.h>
+#endif
 
 namespace {
+// Wall-clock deadlines include descheduling. On Linux, separately measure
+// the thread's consumed CPU time (not a Windows real-time performance claim).
+double threadCpuSeconds() noexcept {
+#if JUCE_LINUX
+    timespec ts{};
+    if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)==0)return double(ts.tv_sec)+1.e-9*double(ts.tv_nsec);
+#endif
+    return -1.;
+}
 void verify(bool ok,const char* message) {
     if(!ok)throw std::runtime_error(message);
 }
@@ -38,7 +52,8 @@ void doubleClick(juce::TextButton* b,const char* error){
 }
 
 int main(int argc,char** argv){
-    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false,offscreenAudit=false,menusOnly=false;
+    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false,offscreenAudit=false,menusOnly=false,liveOnly=false,compareOnly=false;
+    std::string compareInput,compareOutput;double compareRate=48000.;
     juce::String capturePath="build/ui-smoke";
     for(int i=1;i<argc;++i){
         const juce::String arg(argv[i]);
@@ -48,6 +63,8 @@ int main(int argc,char** argv){
         else if(arg=="--native")nativeOnly=true;
         else if(arg=="--no-capture")noCapture=true;
         else if(arg=="--monitor")monitorOnly=true;
+        else if(arg=="--live")liveOnly=true;
+        else if(arg=="--render-ab"&&i+3<argc){compareOnly=true;compareInput=argv[++i];compareOutput=argv[++i];compareRate=std::stod(argv[++i]);}
         else if(arg=="--output" && i+1<argc)capturePath=argv[++i];
         else {std::cerr<<"Unknown Quick4 argument: "<<arg.toStdString()<<"\n";return 2;}
     }
@@ -58,6 +75,76 @@ int main(int argc,char** argv){
         std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
         verify(editor!=nullptr,"Actual editor was not created");
         editor->setVisible(true);
+        if(compareOnly) {
+            // Optional private A/B fixture: identical real stereo float input,
+            // factory setup and sample-clock automation on both revisions.
+            verify(compareRate>=44100.&&compareRate<=192000.,"Unsupported A/B rate");
+            std::ifstream in(compareInput,std::ios::binary|std::ios::ate);
+            verify(bool(in)&&in.tellg()>0&&in.tellg()%8==0,"Invalid stereo float input");
+            const auto bytes=in.tellg();std::vector<float> samples(size_t(bytes)/sizeof(float));
+            in.seekg(0);in.read(reinterpret_cast<char*>(samples.data()),bytes);verify(bool(in),"A/B input read failed");
+            auto set=[&](const char* id,float v){auto* q=processor.parameters.getParameter(id);verify(q!=nullptr,"A/B parameter missing");q->setValueNotifyingHost(q->convertTo0to1(v));};
+            processor.applyFactoryPreset(0);set("order",8);
+            for(auto id:SkellFlangAudioProcessor::layerParameterIDs)set(id,1.f);
+            processor.prepareToPlay(compareRate,64);
+            juce::MidiBuffer midi;
+            for(size_t offset=0;offset<samples.size()/2;offset+=64){
+                const int length=int(std::min<size_t>(64,samples.size()/2-offset));
+                // Long steady sections, fade-out/rejoin, and real automation.
+                const int scene=int(double(offset)/compareRate*4.)%16;
+                for(size_t k=0;k<5;++k)set(SkellFlangAudioProcessor::layerParameterIDs[k],(scene<6||int(k)!=scene%5)?1.f:0.f);
+                if(offset%4096==0){set("depth",.2f+.6f*float((offset/4096)%5)/4.f);set("speed",.35f+.1f*float((offset/4096)%4));set("feedback",scene%2?.51f:-.31f);}
+                juce::AudioBuffer<float> audio(2,length);
+                for(int i=0;i<length;++i)for(int ch=0;ch<2;++ch)audio.setSample(ch,i,samples[2*(offset+size_t(i))+size_t(ch)]);
+                processor.processBlock(audio,midi);
+                for(int i=0;i<length;++i)for(int ch=0;ch<2;++ch){const auto y=audio.getSample(ch,i);verify(std::isfinite(y),"A/B output nonfinite");samples[2*(offset+size_t(i))+size_t(ch)]=y;}
+            }
+            std::ofstream out(compareOutput,std::ios::binary);out.write(reinterpret_cast<const char*>(samples.data()),bytes);verify(bool(out),"A/B output write failed");
+            verify(processor.getLatencySamples()==0,"A/B nonzero PDC");std::cout<<"Rendered "<<samples.size()/2<<" frames at "<<compareRate<<" Hz\n";return 0;
+        }
+        if(liveOnly) {
+            using Clock=std::chrono::steady_clock;
+            const auto output=juce::File::isAbsolutePath(capturePath)?juce::File(capturePath):juce::File::getCurrentWorkingDirectory().getChildFile(capturePath);
+            verify(output.createDirectory().wasOk(),"Cannot create live capture folder");
+            processor.applyFactoryPreset(0);
+            for(auto id:SkellFlangAudioProcessor::layerParameterIDs){auto* p=processor.parameters.getParameter(id);p->setValueNotifyingHost(1.f);}
+            processor.prepareToPlay(48000.,64);
+            juce::MidiBuffer midi;juce::AudioBuffer<float> audio(2,64);
+            int frames=0;double worstFrame=0.;std::vector<double> durations;
+            for(int width:{540,720,900,1080})for(float scale:{1.f,1.25f,1.5f,2.f}){
+                editor->setSize(width,juce::roundToInt(width*500./720.));editor->setScaleFactor(scale);
+                verify(std::abs(editor->getTransform().mat00-scale)<1.e-5f,"Host scale factor lost");
+                verify(editor->getWidth()==width,"Host scaling changed logical editor width");
+                const auto stem=juce::String(width)+"-"+juce::String(juce::roundToInt(scale*100));
+                const auto start=Clock::now();
+                // Audio advances before real message-thread timer delivery.
+                for(int b=0;b<25;++b){for(int i=0;i<64;++i){const auto t=double((frames*25+b)*64+i);audio.setSample(0,i,.32f*float(std::sin(t*.071)));audio.setSample(1,i,.22f*float(std::sin(t*.079)));}processor.processBlock(audio,midi);}
+                std::this_thread::sleep_for(std::chrono::milliseconds(35));juce::Timer::callPendingTimersSynchronously();
+                const auto before=Clock::now();
+                auto shot=editor->createComponentSnapshot(editor->getLocalBounds(),true,scale);
+                verify(shot.isValid()&&std::abs(shot.getWidth()-width*scale)<=1.f&&std::abs(shot.getHeight()-editor->getHeight()*scale)<=1.f,"Wrong physical capture size");
+                const double render=1000.*std::chrono::duration<double>(Clock::now()-before).count();durations.push_back(render);worstFrame=std::max(worstFrame,render);
+                verify(skellcore::ui::headless::writePng(shot,output.getChildFile("live-"+stem+".png")),"Live scale screenshot failed");
+                ++frames;(void)start;
+            }
+            editor->setScaleFactor(1.f);editor->setSize(720,500);
+            // Same-size live sequence proves the actual SIGNAL graphic changes
+            // after timer ticks; compare only its pixels, not the CPU footer.
+            std::uint64_t previous=0;int changed=0;
+            for(int frame=0;frame<20;++frame){
+                for(int b=0;b<25;++b){for(int i=0;i<64;++i){const auto t=double((frame*25+b)*64+i);const float v=frame<10?.35f*float(std::sin(t*.037)):0.f;audio.setSample(0,i,v);audio.setSample(1,i,v*.6f);}processor.processBlock(audio,midi);}
+                std::this_thread::sleep_for(std::chrono::milliseconds(35));juce::Timer::callPendingTimersSynchronously();
+                auto shot=editor->createComponentSnapshot(editor->getLocalBounds(),true);
+                std::uint64_t fingerprint=14695981039346656037ull;
+                for(int y=168;y<258;++y)for(int x=558;x<687;++x){fingerprint^=shot.getPixelAt(x,y).getARGB();fingerprint*=1099511628211ull;}
+                if(frame&&fingerprint!=previous)++changed;previous=fingerprint;
+                if(frame==0||frame==5||frame==10||frame==19)verify(skellcore::ui::headless::writePng(shot,output.getChildFile("animation-"+juce::String(frame)+".png")),"Animation snapshot failed");
+            }
+            verify(changed>=8,"Signal animation did not update on timer frames");
+            std::sort(durations.begin(),durations.end());
+            std::cout<<frames<<" physical scale captures; 20 timer-driven frames, "<<changed<<" changed scope transitions; offscreen snapshot median "<<durations[durations.size()/2]<<" ms max "<<worstFrame<<" ms\n";
+            return 0;
+        }
         if(menusOnly) {
             const auto output=juce::File::isAbsolutePath(capturePath)?juce::File(capturePath):juce::File::getCurrentWorkingDirectory().getChildFile(capturePath);
             verify(output.createDirectory().wasOk(),"Cannot create menu capture folder");
@@ -144,46 +231,94 @@ int main(int argc,char** argv){
                 double mean=0.;for(double t:times)mean+=t/double(times.size());
                 std::cout<<"Solo CPU preset "<<preset<<" at 48k/64: mean "<<mean<<"% p95 "<<times[190]<<"% peak "<<times.back()<<"%\n";
             }
-            processor.applyFactoryPreset(0);processor.prepareToPlay(48000.,64);
-            std::atomic<bool> quit{false},bad{false};
-            std::atomic<unsigned> blocks{0};
-            std::thread audioThread([&]{
-                juce::AudioBuffer<float> audio(2,64);juce::MidiBuffer midi;
-                while(!quit.load(std::memory_order_acquire)) {
-                    for(int i=0;i<64;++i){audio.setSample(0,i,.2f);audio.setSample(1,i,-.13f);}
-                    processor.processBlock(audio,midi);
-                    for(int i=0;i<64;++i)if(!std::isfinite(audio.getSample(0,i))||!std::isfinite(audio.getSample(1,i)))bad.store(true);
-                    blocks.fetch_add(1,std::memory_order_relaxed);
-                    std::this_thread::sleep_for(std::chrono::microseconds(500));
+            for(double sr:{48000.,192000.}) {
+                processor.applyFactoryPreset(0);set("order",8);processor.prepareToPlay(sr,64);
+                if(!editor){editor.reset(processor.createEditor());editor->setVisible(true);}
+                std::atomic<bool> quit{false},bad{false};
+                std::atomic<unsigned> blocks{0},deadlineMisses{0};
+                unsigned cpuMisses=0,wallOnlyMisses=0,unclassifiedMisses=0,clockMismatch=0;
+                double worst=0.,worstCpu=0.;
+                std::array<unsigned,101> cpuHistogram{};
+                std::array<unsigned,32> missedMasks{};
+                std::array<unsigned,32> maskBlocks{};
+                unsigned cpuSamples=0;
+                std::thread audioThread([&]{
+                    juce::AudioBuffer<float> audio(2,64);juce::MidiBuffer midi;
+                    std::array<const std::atomic<float>*,5> layerSnapshot{};
+                    for(size_t k=0;k<layerSnapshot.size();++k)layerSnapshot[k]=processor.parameters.getRawParameterValue(SkellFlangAudioProcessor::layerParameterIDs[k]);
+                    auto next=Clock::now();const auto period=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(64./sr));
+                    unsigned sample=0;
+                    while(!quit.load(std::memory_order_acquire)) {
+                        for(int i=0;i<64;++i){const auto t=double(sample++);audio.setSample(0,i,.2f*float(std::sin(t*.041)));audio.setSample(1,i,.13f*float(std::sin(t*.079)));}
+                        unsigned mask=0;
+                        for(unsigned k=0;k<layerSnapshot.size();++k)if(layerSnapshot[k]->load(std::memory_order_relaxed)>.5f)mask|=(1u<<k);
+                        ++maskBlocks[mask];
+                        const auto begin=Clock::now();
+                        const double cpuBegin=threadCpuSeconds();
+                        processor.processBlock(audio,midi);
+                        const double cpuEnd=threadCpuSeconds();
+                        const double budget=100.*std::chrono::duration<double>(Clock::now()-begin).count()*sr/64.;
+                        worst=std::max(worst,budget);
+                        const double cpuBudget=cpuBegin>=0.&&cpuEnd>=cpuBegin?100.*(cpuEnd-cpuBegin)*sr/64.:-1.;
+                        // Exclude inconsistent clock samples, e.g. clock virtualization
+                        // or timer-source anomalies, rather than attributing them to DSP.
+                        const bool hasCpu=cpuBudget>=0.&&cpuBudget<=budget+100.*2.e-6*sr/64.;
+                        if(cpuBudget>=0.&&!hasCpu)++clockMismatch;
+                        if(hasCpu){worstCpu=std::max(worstCpu,cpuBudget);++cpuSamples;
+                            ++cpuHistogram[size_t(std::clamp(int(cpuBudget),0,100))];}
+                        if(budget>100.){
+                            deadlineMisses.fetch_add(1,std::memory_order_relaxed);
+                            ++missedMasks[mask];
+                            if(!hasCpu)++unclassifiedMisses;
+                            else if(cpuBudget>100.)++cpuMisses;
+                            else ++wallOnlyMisses;
+                        }
+                        for(int i=0;i<64;++i)if(!std::isfinite(audio.getSample(0,i))||!std::isfinite(audio.getSample(1,i)))bad.store(true);
+                        blocks.fetch_add(1,std::memory_order_release);
+                        next+=period;if(next<Clock::now())next=Clock::now();std::this_thread::sleep_until(next);
+                    }
+                });
+                struct StopAudio {
+                    std::atomic<bool>& stop;std::thread& thread;
+                    ~StopAudio(){stop.store(true,std::memory_order_release);if(thread.joinable())thread.join();}
+                } stopAudio{quit,audioThread};
+                const auto audioAdvance=[&]{
+                    const auto start=blocks.load(std::memory_order_acquire);
+                    // At least 32 ms of processed audio: complete the 25 ms
+                    // layer ramp even at the high-rate/64-sample setting.
+                    const auto count=unsigned(std::ceil(sr*.032/64.));
+                    const auto deadline=Clock::now()+std::chrono::seconds(2);
+                    while(blocks.load(std::memory_order_acquire)<start+count&&Clock::now()<deadline){
+                        juce::Timer::callPendingTimersSynchronously();std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    verify(blocks.load(std::memory_order_acquire)>=start+count,"Audio stalled during editor operation");
+                };
+                for(int round=0;round<12;++round){
+                    for(const auto* name:{"CHORUS","FLANGER","FLANGUS","ORBIT","DIMENSION"}){
+                        click(findButton(*editor,name),"Effect switch failed during concurrent audio");audioAdvance();
+                    }
+                    for(const auto* name:{"CHORUS","FLANGER","FLANGUS","ORBIT"}){
+                        doubleClick(findButton(*editor,name),"Layer toggle failed during concurrent audio");audioAdvance();
+                    }
+                    // Tear down with actual open menu and active audio.
+                    if(round%4==0)click(byID(*editor,"preset"),"Cannot open preset before editor closure");
+                    editor.reset();audioAdvance();
+                    editor.reset(processor.createEditor());verify(editor!=nullptr,"Editor reopening failed");editor->setVisible(true);
+                    editor->setSize(540+180*(round%4),375+125*(round%4));
+                    editor->setScaleFactor(1.f+.25f*(round%4));
                 }
-            });
-            struct StopAudio {
-                std::atomic<bool>& stop;std::thread& thread;
-                ~StopAudio(){stop.store(true,std::memory_order_release);if(thread.joinable())thread.join();}
-            } stopAudio{quit,audioThread};
-            const auto audioAdvance=[&]{
-                const auto start=blocks.load(std::memory_order_acquire);
-                const auto deadline=Clock::now()+std::chrono::seconds(2);
-                while(blocks.load(std::memory_order_acquire)<start+4 && Clock::now()<deadline)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                verify(blocks.load(std::memory_order_acquire)>=start+4,"Audio stalled during editor operation");
-            };
-            for(int round=0;round<16;++round){
-                for(const auto* name:{"CHORUS","FLANGER","FLANGUS","ORBIT","DIMENSION"}){
-                    click(findButton(*editor,name),"Effect switch failed during concurrent audio");audioAdvance();
-                }
-                for(const auto* name:{"CHORUS","FLANGER","FLANGUS","ORBIT"}){
-                    doubleClick(findButton(*editor,name),"Layer toggle failed during concurrent audio");audioAdvance();
-                }
-                editor.reset();audioAdvance();
-                editor.reset(processor.createEditor());
-                verify(editor!=nullptr,"Editor reopening failed");
-                editor->setVisible(true);
+                editor.reset();quit.store(true,std::memory_order_release);audioThread.join();
+                verify(blocks.load()>0&&!bad.load()&&processor.getLatencySamples()==0,"Audio/editor concurrent stress failed");
+                std::cout<<"12 editor teardown/reopen cycles at "<<sr<<" Hz, "<<blocks.load()<<" audio blocks; deadline misses "<<deadlineMisses.load()<<", peak callback "<<worst<<"%; monitoring stress passed\n";
+                if(cpuSamples){
+                    const auto rank=unsigned(std::ceil(.99*cpuSamples));unsigned cumulative=0,p99=0;
+                    for(;p99<cpuHistogram.size();++p99){cumulative+=cpuHistogram[p99];if(cumulative>=rank)break;}
+                    std::cout<<"Thread CPU diagnostic "<<sr<<" Hz: CPU-over-budget "<<cpuMisses<<", wall-only over-budget "<<wallOnlyMisses<<", unclassified "<<unclassifiedMisses<<", rejected clock samples "<<clockMismatch<<", thread CPU p99 bucket "<<p99<<"%, peak "<<worstCpu<<"% (wall-only includes scheduling and measurement overhead)\n";
+                    for(unsigned mask=0;mask<32;++mask)if(missedMasks[mask])
+                        std::cout<<"Requested layer mask "<<mask<<": "<<missedMasks[mask]<<" / "<<maskBlocks[mask]<<" deadline misses (snapshot before callback, not necessarily settled)\n";
+                }else std::cout<<"Thread CPU diagnostic unavailable on this platform\n";
+                processor.releaseResources();
             }
-            editor.reset();
-            quit.store(true,std::memory_order_release);audioThread.join();
-            verify(blocks.load()>0&&!bad.load(),"Audio/editor concurrent stress failed");
-            std::cout<<"16 editor teardown/reopen cycles, "<<blocks.load()<<" audio blocks; monitoring stress passed\n";
             return 0;
         }
         // Quick4 captures the *actual* JUCE component tree offscreen, like

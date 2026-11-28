@@ -12,6 +12,17 @@ constexpr double pi = 3.14159265358979323846;
 inline float saturate(float x) noexcept {
     return std::isfinite(x) ? std::tanh(std::clamp(x, -8.f, 8.f)) : 0.f;
 }
+// Small recirculated samples dominate the refreshed comb paths. Evaluate the
+// convergent tanh series in double precision through x^9 for |x| <= 1/4;
+// the first omitted term is below 4e-9 there. Preserve the existing library
+// curve for larger signals, nonfinite values, and all legacy saturation.
+inline float feedbackSaturate(float x) noexcept {
+    if(std::abs(x)<=.25f) {
+        const double v=x,z=v*v;
+        return float(v+v*z*(-1./3.+z*(2./15.+z*(-17./315.+z*(62./2835.)))));
+    }
+    return saturate(x);
+}
 // Preserve transparent floating-point wet samples below -0.92 dBFS.
 // Above this threshold, a continuously differentiable safety knee catches
 // unexpected peaks without the ever-present tanh coloration of quiet audio.
@@ -86,8 +97,26 @@ class ControlSmoother {
 public:
     void prepare(double rate) noexcept {
         coefficient=float(1.-std::exp(-1./(std::max(8000.,rate)*.004)));
-        initialized=false;
+        initialized=false;blockState=0;
         qualityStep=float(1./(std::max(8000.,rate)*.02));
+    }
+    // Call once per audio block before nextConstantBlock. The caller must
+    // supply one immutable target for this smoother during that block.
+    void beginConstantBlock() noexcept {blockState=0;}
+    Controls nextConstantBlock(const Controls& target) noexcept {
+        if(blockState==2)return state;
+        if(blockState==1)return next(target);
+        const auto before=state;
+        const bool wasInitialized=initialized;
+        const auto result=next(target);
+        // If a full one-pole step is already a floating-point fixed point,
+        // repeating it with the same target cannot move it on this block.
+        bool fixed=wasInitialized&&before.depth==state.depth&&before.speed==state.speed&&
+            before.delay==state.delay&&before.spread==state.spread&&before.cross==state.cross&&
+            before.feedback==state.feedback&&before.tone==state.tone&&before.motionQuality==state.motionQuality;
+        for(int i=0;i<4;++i)fixed=fixed&&before.extras[i]==state.extras[i];
+        blockState=fixed?2:1;
+        return result;
     }
     Controls next(const Controls& target) noexcept {
         if(!initialized){state=target;initialized=true;}
@@ -110,18 +139,28 @@ private:
     Controls state{};
     float coefficient=.004f,qualityStep=.001f;
     bool initialized=false;
+    int blockState=0;
 };
 
 class Delay {
 public:
     void prepare(double rate, double seconds) {
-        data.assign(static_cast<size_t>(std::ceil(rate*seconds)) + 12u, 0.f); head=0;
+        data.assign(static_cast<size_t>(std::ceil(rate*seconds)) + 12u, 0.f); head=written=0;
     }
     float read(double samples) const noexcept {
         if(data.empty()) return 0;
         const double d=std::clamp(std::isfinite(samples)?samples:3.0, 3.0, double(data.size()-4));
         const int idx=int(d); const float t=float(d-idx);
-        const float a=at(idx-1), b=at(idx), c=at(idx+1), e=at(idx+2);
+        float a,b,c,e;
+        // The four taps are contiguous except at the ring boundary. On the
+        // normal path, use one index and four loads instead of four wraps.
+        const int first=int(head)-idx+1;
+        if(size_t(idx+2)<=written&&first>=3) {
+            const auto* q=data.data()+first;
+            a=q[0];b=q[-1];c=q[-2];e=q[-3];
+        } else {
+            a=at(idx-1);b=at(idx);c=at(idx+1);e=at(idx+2);
+        }
         const float m0=.5f*(c-a), m1=.5f*(e-b);
         const float t2=t*t, t3=t2*t;
         return (2*t3-3*t2+1)*b+(t3-2*t2+t)*m0+(-2*t3+3*t2)*c+(t3-t2)*m1;
@@ -130,18 +169,22 @@ public:
         if(data.empty()) return;
         data[head]=std::isfinite(x)?std::clamp(x,-2.f,2.f):0.f;
         if(++head==data.size())head=0;
+        if(written<data.size())++written;
     }
-    void clear() noexcept { std::fill(data.begin(),data.end(),0.f);head=0; }
+    // Logical zero history: constant time on the callback, even at 192 kHz.
+    // Unwritten taps read as zero until a complete new history exists.
+    void clear() noexcept {head=written=0;}
 private:
     float at(int lag) const noexcept {
         // The read lag is always in [2, size-2]. It can wrap at most once,
         // so avoid a costly integer division/modulo in every interpolated tap.
+        if(size_t(lag)>written)return 0.f;
         int index=int(head)-lag;
         if(index<0)index+=int(data.size());
         return data[size_t(index)];
     }
     std::vector<float> data;
-    size_t head=0;
+    size_t head=0,written=0;
 };
 class PitchTracker {
 public:
@@ -260,7 +303,7 @@ class EngineBank {
             // Keep the legacy path exact for Orbit and restored older modes.
             const float feedback=low[ch]*fb[ch];
             float send;
-            if(transparentInput>=1.f)send=input+saturate(feedback);
+            if(transparentInput>=1.f)send=input+feedbackSaturate(feedback);
             else if(transparentInput<=0.f)send=saturate(input+feedback);
             else {
                 const float old=saturate(input+feedback);
@@ -459,15 +502,18 @@ public:
                 outR+=v.air[1]*gains[1];
             } else { // ORBIT: amplitude / ITD / air-distance approximation.
                 // Keep the approved legacy geometry exactly at quality=0.
-                const float angle=float(2*pi*(cycle+double(i)/n*p.spread));
-                const float x=std::cos(angle),y=std::sin(angle)*(1.f-.6f*bound(p.extras[1]));
                 const float radius=.25f+.75f*bound(p.extras[0]);
-                double d=sr*.001*(3.+6.*radius);
-                double itd=sr*.001*(.2+.9*bound(p.cross))*radius*x;
-                float gainL=1-.45f*x,gainR=1+.45f*x;
-                float coeff=.15f+.7f*(1-bound(p.extras[2])*.6f);
-                float distanceGain=.9f+.1f*y;
-                float coeffR=coeff;
+                double d=0.,itd=0.;
+                float gainL=0.f,gainR=0.f,coeff=0.f,coeffR=0.f,distanceGain=0.f;
+                if(quality<1.f) {
+                    const float angle=float(2*pi*(cycle+double(i)/n*p.spread));
+                    const float x=std::cos(angle),y=std::sin(angle)*(1.f-.6f*bound(p.extras[1]));
+                    d=sr*.001*(3.+6.*radius);
+                    itd=sr*.001*(.2+.9*bound(p.cross))*radius*x;
+                    gainL=1-.45f*x;gainR=1+.45f*x;
+                    coeff=.15f+.7f*(1-bound(p.extras[2])*.6f);
+                    distanceGain=.9f+.1f*y;coeffR=coeff;
+                }
                 if(quality>0.f) {
                     // Cluster the orbiting voices rather than distribute an
                     // entire ring: otherwise high Order cancels pan motion.
@@ -490,11 +536,16 @@ public:
                         return float(omega/(1.+omega));
                     };
                     const float newDistance=.9f+.1f*radius*depth*front;
-                    d+=quality*(centre-d);itd+=quality*(ear-itd);
-                    gainL+=quality*(newL-gainL);gainR+=quality*(newR-gainR);
-                    coeffR+=quality*(air(std::max(0.f,-side))-coeffR);
-                    coeff+=quality*(air(std::max(0.f,side))-coeff);
-                    distanceGain+=quality*(newDistance-distanceGain);
+                    const float newCoeffR=air(std::max(0.f,-side)),newCoeff=air(std::max(0.f,side));
+                    if(quality>=1.f) {
+                        d=centre;itd=ear;gainL=newL;gainR=newR;
+                        coeffR=newCoeffR;coeff=newCoeff;distanceGain=newDistance;
+                    } else {
+                        d+=quality*(centre-d);itd+=quality*(ear-itd);
+                        gainL+=quality*(newL-gainL);gainR+=quality*(newR-gainR);
+                        coeffR+=quality*(newCoeffR-coeffR);coeff+=quality*(newCoeff-coeff);
+                        distanceGain+=quality*(newDistance-distanceGain);
+                    }
                 }
                 // Keep each source channel independent. Summing L+R before
                 // orbiting erased anti-phase stereo and could go completely silent.
