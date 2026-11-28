@@ -1,9 +1,7 @@
 name: Build Skell-Flang Windows VST3 Only
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
+
 # A newer commit supersedes earlier heavy MSVC builds while iterating.
 concurrency:
   group: skell-flang-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}

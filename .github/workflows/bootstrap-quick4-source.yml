@@ -1,17 +1,16 @@
-name: One-time Skell Flang offline source transfer
-# Repository checkout bytes only; never screenshots or UI rendering in Actions.
-# Source transferred once. Manual-only fallback; screenshots build locally.
+name: Transfer exact Flang source for offline Quick4
 on:
-  workflow_dispatch:
+  pull_request:
+    branches: [feature/skelly-raw-flangus-20261124]
 jobs:
   source:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - name: Export source and original assets
-        shell: bash
+      - uses: actions/checkout@v5
+        with:
+          ref: fad039cdcfc6118288168418b6ea16ab59d6cbb3
+      - name: Export exact source
         run: |
-          set -euo pipefail
           git archive HEAD -o skell-flang-local-source.tar
           gzip -n skell-flang-local-source.tar
           git rev-parse HEAD > source-commit.txt

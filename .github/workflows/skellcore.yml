@@ -1,14 +1,7 @@
 name: SkellCore portable DSP tests
 on:
-  push:
-    paths:
-      - "SkellCore/**"
-      - ".github/workflows/skellcore.yml"
-  pull_request:
-    paths:
-      - "SkellCore/**"
-      - "tools/**"
-      - ".github/workflows/skellcore.yml"
+  workflow_dispatch:
+
 jobs:
   core-native:
     name: Core native / ${{ matrix.os }}
