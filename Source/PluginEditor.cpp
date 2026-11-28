@@ -7,6 +7,23 @@
 
 namespace {
 constexpr int baseW=720,baseH=500;
+juce::Font type(float height,int style=juce::Font::plain) {
+    return juce::Font(juce::FontOptions(height,style).withMetricsKind(juce::TypefaceMetricsKind::legacy));
+}
+struct FaderTravel {
+    float scale,capWidth,capHeight,railTop,railBottom;
+    int top,bottom;
+};
+FaderTravel faderTravel(int width,int height) {
+    const float u=std::max(.1f,float(height)/142.f);
+    const float capW=juce::jlimit(20.f*u,43.f*u,float(width)*.64f);
+    const float capH=juce::jlimit(23.f*u,43.f*u,capW*1.18f);
+    const float railTop=20.f*u,railBottom=float(height)-15.f*u;
+    const int top=juce::roundToInt(railTop+capH*.5f);
+    const int bottom=std::max(top+1,juce::roundToInt(railBottom-capH*.5f));
+    return {u,capW,capH,railTop,railBottom,top,bottom};
+}
+
 const juce::Colour bone=juce::Colour::fromRGB(226,239,230);
 const juce::Colour muted=juce::Colour::fromRGB(143,169,164);
 const char* modes[]{"CHORUS","FLANGER","VOWEL (LEGACY)","REVERSE (LEGACY)",
@@ -23,8 +40,7 @@ juce::String characterTitle(const int mode) {
 }
 float characterTitleWidth(const int mode,const float scale) {
     // Caption and chevron share the exact same responsive font metrics.
-    return juce::Font(10.f*compactTextBoost(scale),juce::Font::bold)
-        .getStringWidthFloat(characterTitle(mode));
+    return juce::GlyphArrangement::getStringWidth(type(10.f*compactTextBoost(scale),juce::Font::bold),characterTitle(mode));
 }
 float editChevronX(const int mode,const float scale) {
     return juce::jlimit(483.f,562.f,
@@ -59,6 +75,12 @@ constexpr std::array<const char*,19> presets{
     "Dimension Air","Dimension Doubler","Dimension Width",
     skellflang::flfactory::chorusDefaultName,skellflang::flfactory::chorusLowEnhanceName,skellflang::flfactory::flangusDefaultName
 };
+juce::PopupMenu::Options popupOptions(juce::Component& target,juce::Component& owner) {
+    auto options=juce::PopupMenu::Options().withTargetComponent(&target)
+        .withMinimumWidth(216).withMaximumNumColumns(1);
+    if(owner.getPeer()==nullptr)options=options.withParentComponent(&owner);
+    return options;
+}
 void styleSlider(juce::Slider& slider,bool vertical){
     slider.setSliderStyle(vertical?juce::Slider::LinearVertical:
                              juce::Slider::RotaryHorizontalVerticalDrag);
@@ -70,7 +92,7 @@ void styleSlider(juce::Slider& slider,bool vertical){
 void label(juce::Label& text,const juce::String& content){
     text.setText(content,juce::dontSendNotification);
     text.setJustificationType(juce::Justification::centred);
-    text.setFont(juce::Font(12.5f));
+    text.setFont(type(12.5f));
     text.setColour(juce::Label::textColourId,muted);
 }
 void panelRect(juce::Graphics&g,float x,float y,float w,float h,
@@ -113,6 +135,14 @@ void FlangLookAndFeel::setTheme(int style) {
     setColour(juce::PopupMenu::highlightedTextColourId,foreground);
 }
 
+juce::Slider::SliderLayout FlangLookAndFeel::getSliderLayout(juce::Slider& slider) {
+    if(slider.getSliderStyle()!=juce::Slider::LinearVertical||slider.getTextBoxPosition()!=juce::Slider::NoTextBox)
+        return juce::LookAndFeel_V4::getSliderLayout(slider);
+    const auto m=faderTravel(slider.getWidth(),slider.getHeight());
+    juce::Slider::SliderLayout layout;
+    layout.sliderBounds={0,m.top,slider.getWidth(),m.bottom-m.top};
+    return layout;
+}
 void FlangLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int w,int h,
                                        float pos,float,float,juce::Slider::SliderStyle style,juce::Slider& control) {
     // LinearHorizontal is used by MORPH. It cannot share a vertical thumb
@@ -147,9 +177,16 @@ void FlangLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int w,int 
     // Reference-style miniature hardware console fader. All geometry is
     // vector-drawn in local slider coordinates, so every JUCE editor size
     // stays sharp, and the host/APVTS value and gesture remain untouched.
-    const float cx=float(x)+float(w)*.5f;
-    const float railTop=float(y)+20.f;
-    const float railBottom=float(y+h)-15.f;
+    // JUCE passes the inset *interaction* region; paint the whole well.
+    // Use the supplied thumb coordinate, rather than re-mapping its value.
+    const auto metrics=faderTravel(control.getWidth(),control.getHeight());
+    const float u=metrics.scale;
+    const juce::Graphics::ScopedSaveState scaled(g);
+    g.addTransform(juce::AffineTransform::scale(u));
+    x=y=0;w=juce::roundToInt(float(control.getWidth())/u);h=142;
+    const float cx=float(control.getWidth())/(2.f*u);
+    const float railTop=metrics.railTop/u;
+    const float railBottom=metrics.railBottom/u;
     const float railLength=std::max(1.f,railBottom-railTop);
     const bool daylight=themeIndex==2;
     // In the Bone theme, the raw neon identity colour is too light against
@@ -194,15 +231,20 @@ void FlangLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int w,int 
                     .withAlpha(daylight?.35f:.26f));
     g.drawLine(cx-.7f,railTop,cx-.7f,railBottom,.65f);
 
-    const float capWidth=juce::jlimit(20.f,43.f,float(w)*.64f);
-    const float capHeight=juce::jlimit(23.f,43.f,capWidth*1.18f);
-    // The thumb uses the full calibrated travel, without clipping at either
-    // end. JUCE supplies the actual skewed slider proportion.
-    const float unit=float(std::clamp(control.valueToProportionOfLength(control.getValue()),0.0,1.0));
-    const float thumbY=juce::jmap(1.f-unit,railTop+capHeight*.5f,railBottom-capHeight*.5f);
-    // The position cue runs beneath the shuttle, just like the reference.
+    const float capWidth=metrics.capWidth/u,capHeight=metrics.capHeight/u;
+    const float thumbY=juce::jlimit(float(metrics.top),float(metrics.bottom),pos)/u;
+    // Bipolar native controls have a real zero reference, not a unipolar
+    // fill from minimum. The zero mark and slider use the same travel.
+    const bool bipolar=control.getMinimum()<0.&&control.getMaximum()>0.;
+    const float zeroY=bipolar?juce::jmap(1.f-float(control.valueToProportionOfLength(0.)),
+        float(metrics.top)/u,float(metrics.bottom)/u):float(metrics.bottom)/u;
+    if(bipolar){
+        g.setColour(secondary.withAlpha(.65f));
+        g.drawLine(cx-15.f,zeroY,cx-8.f,zeroY,1.15f);
+        g.drawLine(cx+8.f,zeroY,cx+15.f,zeroY,1.15f);
+    }
     g.setColour(railAccent.withAlpha(daylight?.94f:.96f));
-    g.drawLine(cx,thumbY+capHeight*.48f,cx,railBottom,1.55f);
+    g.drawLine(cx,thumbY,cx,zeroY,1.55f);
 
     const float left=cx-capWidth*.5f,top=thumbY-capHeight*.5f;
     juce::Path metal;
@@ -264,7 +306,7 @@ void FlangLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int w,int 
         : juce::String(juce::roundToInt(control.getValue()*100.))+"%";
     g.setColour((daylight?juce::Colour::fromRGB(63,76,75)
                           :juce::Colour::fromRGB(165,187,179)).withAlpha(.82f));
-    g.setFont(juce::Font(juce::jlimit(8.f,10.3f,float(w)*.215f),
+    g.setFont(type(juce::jlimit(8.f,10.3f,float(w)*.215f)*compactTextBoost(u),
                          juce::Font::bold));
     const auto readout=control.getProperties().getWithDefault("displayValue",rawReadout).toString();
     g.drawFittedText(readout,x+1,y+2,w-2,13,juce::Justification::centred,1,.72f);
@@ -272,11 +314,14 @@ void FlangLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int w,int 
 }
 
 void FlangLookAndFeel::drawRotarySlider(juce::Graphics&g,int x,int y,int w,int h,
-                                        float position,float start,float end,juce::Slider&) {
+                                        float position,float start,float end,juce::Slider& slider) {
     // Compact machined hardware dial: real stepped edge, light-catching bevels,
     // satin graphite face and engraved index. Pure vector drawing at all sizes.
-    const float cx=float(x)+float(w)*.5f,cy=float(y)+float(h)*.5f;
-    const float radius=float(std::min(w,h))*.318f;
+    const float u=std::max(.1f,float(std::min(w,h))/59.f);
+    const juce::Graphics::ScopedSaveState scaled(g);
+    g.addTransform(juce::AffineTransform::scale(u).translated(float(x),float(y)));
+    const float cx=float(w)/(2.f*u),cy=float(h)/(2.f*u);
+    const float radius=59.f*.294f;
     const float rimRadius=radius+3.0f;
     const bool boneTheme=themeIndex==2;
     const auto arcAccent=boneTheme
@@ -304,12 +349,22 @@ void FlangLookAndFeel::drawRotarySlider(juce::Graphics&g,int x,int y,int w,int h
         g.drawLine(cx+std::sin(a)*inner,cy-std::cos(a)*inner,
                    cx+std::sin(a)*outer,cy-std::cos(a)*outer,.72f);
     }
-    juce::Path sweep;
-    sweep.addCentredArc(cx,cy,rimRadius+3.5f,rimRadius+3.5f,0.f,
-                        start,start+(end-start)*position,true);
-    g.setColour(arcAccent.withAlpha(.94f));
-    g.strokePath(sweep,juce::PathStrokeType(2.05f,
-                 juce::PathStrokeType::curved,juce::PathStrokeType::rounded));
+    const float zero=slider.getMinimum()<0.&&slider.getMaximum()>0.
+        ?float(slider.valueToProportionOfLength(0.)):0.f;
+    const float a0=start+(end-start)*zero,a1=start+(end-start)*position;
+    if(std::abs(a1-a0)>.0001f){
+        juce::Path sweep;
+        sweep.addCentredArc(cx,cy,rimRadius+3.5f,rimRadius+3.5f,0.f,
+                            std::min(a0,a1),std::max(a0,a1),true);
+        g.setColour(arcAccent.withAlpha(.94f));
+        g.strokePath(sweep,juce::PathStrokeType(2.05f,
+                     juce::PathStrokeType::curved,juce::PathStrokeType::rounded));
+    }
+    if(zero>0.f){
+        g.setColour(secondary.withAlpha(.9f));
+        g.drawLine(cx+std::sin(a0)*(rimRadius+4.5f),cy-std::cos(a0)*(rimRadius+4.5f),
+                   cx+std::sin(a0)*(rimRadius+7.f),cy-std::cos(a0)*(rimRadius+7.f),1.1f);
+    }
 
     // The cast shadow is intentionally below the rim; this grounds the dial.
     g.setColour(juce::Colours::black.withAlpha(boneTheme?.19f:.52f));
@@ -372,6 +427,21 @@ void FlangLookAndFeel::drawRotarySlider(juce::Graphics&g,int x,int y,int w,int h
                cx+inset*.30f,cy-inset*.73f,.65f);
 }
 
+void FlangLookAndFeel::drawLabel(juce::Graphics& g,juce::Label& label) {
+    if(!label.getComponentID().startsWith("knob-label-")){
+        juce::LookAndFeel_V4::drawLabel(g,label);return;
+    }
+    const auto b=label.getLocalBounds();
+    const int top=juce::roundToInt(float(b.getHeight())*.52f);
+    g.setColour(secondary);
+    g.setFont(type(float(top)*.86f,juce::Font::bold));
+    g.drawFittedText(label.getText(),b.withHeight(top),juce::Justification::centred,1,.8f);
+    const auto ink=themeIndex==2?accent.interpolatedWith(foreground,.55f):accent;
+    g.setColour(ink.withAlpha(.94f));
+    g.setFont(type(float(b.getHeight()-top)*.91f));
+    g.drawFittedText(label.getProperties().getWithDefault("valueText","").toString(),
+                     b.withTrimmedTop(top),juce::Justification::centred,1,.8f);
+}
 void FlangLookAndFeel::drawButtonBackground(juce::Graphics&g,juce::Button&button,
                                              const juce::Colour&,bool hover,bool down) {
     const auto b=button.getLocalBounds().toFloat().reduced(1.f);
@@ -397,14 +467,15 @@ void FlangLookAndFeel::drawButtonBackground(juce::Graphics&g,juce::Button&button
         g.setColour(accent.withAlpha(.92f));
         g.fillRoundedRectangle(b.getX()+1.4f,b.getY()+6.f,
                                2.1f,b.getHeight()-12.f,1.f);
-        const float divider=b.getRight()-29.f;
+        const float u=float(button.getHeight())/34.f;
+        const float divider=b.getRight()-29.f*u;
         g.setColour(outline.withAlpha(.92f));
         g.drawLine(divider,b.getY()+5.f,divider,b.getBottom()-5.f,.85f);
-        const float ax=b.getRight()-15.f,ay=b.getCentreY()+.6f;
+        const float ax=b.getRight()-15.f*u,ay=b.getCentreY()+.6f*u;
         juce::Path arrow;
-        arrow.startNewSubPath(ax-3.5f,ay-1.7f);
-        arrow.lineTo(ax,ay+1.8f);
-        arrow.lineTo(ax+3.5f,ay-1.7f);
+        arrow.startNewSubPath(ax-3.5f*u,ay-1.7f*u);
+        arrow.lineTo(ax,ay+1.8f*u);
+        arrow.lineTo(ax+3.5f*u,ay-1.7f*u);
         g.setColour(hover?accent:secondary);
         g.strokePath(arrow,juce::PathStrokeType(1.5f,
                      juce::PathStrokeType::curved,juce::PathStrokeType::rounded));
@@ -426,6 +497,9 @@ void FlangLookAndFeel::drawButtonBackground(juce::Graphics&g,juce::Button&button
         g.setColour(selected?glyphAccent.withAlpha(.94f):outline.withAlpha(.90f));
         g.drawRoundedRectangle(b,5.5f,selected?1.25f:.8f);
         const float cx=b.getCentreX(),cy=b.getCentreY();
+        const juce::Graphics::ScopedSaveState glyphScale(g);
+        const float u=float(button.getHeight())/32.f;
+        g.addTransform(juce::AffineTransform::scale(u,u,cx,cy));
         g.setColour(selected?glyphAccent:secondary.withAlpha(.92f));
         constexpr float start=-2.15f,end=2.62f,radius=8.1f;
         juce::Path circle;
@@ -468,6 +542,9 @@ void FlangLookAndFeel::drawButtonBackground(juce::Graphics&g,juce::Button&button
             g.fillRoundedRectangle(b.reduced(1.5f),3.f);
         }
         const float cx=b.getCentreX(),cy=b.getCentreY();
+        const juce::Graphics::ScopedSaveState glyphScale(g);
+        const float u=float(button.getHeight())/21.f;
+        g.addTransform(juce::AffineTransform::scale(u,u,cx,cy));
         g.setColour(displayAccent.withAlpha(.95f));
         juce::Path chevron;
         chevron.startNewSubPath(cx-2.0f,cy-3.3f);
@@ -555,6 +632,9 @@ void FlangLookAndFeel::drawButtonBackground(juce::Graphics&g,juce::Button&button
             }
         } else {
             // Eight-tooth machined gear with a real centre aperture.
+            const juce::Graphics::ScopedSaveState glyphScale(g);
+            const float u=float(button.getHeight())/32.f;
+            g.addTransform(juce::AffineTransform::scale(u,u,cx,cy));
             const float r=7.9f;
             juce::Path gear;
             for(int i=0;i<32;++i) {
@@ -625,33 +705,32 @@ void FlangLookAndFeel::drawButtonText(juce::Graphics& g,
     const auto bounds=button.getLocalBounds();
     if(id=="preset") {
         const float height=float(bounds.getHeight());
-        const int pad=13;
-        g.setColour(secondary.withAlpha(.90f));
-        g.setFont(juce::Font(juce::jlimit(7.8f,9.5f,height*.265f),
-                             juce::Font::bold));
-        g.drawFittedText("SOUND LIBRARY",pad,3,bounds.getWidth()-pad-40,
+        const float u=height/34.f,boost=compactTextBoost(u);
+        const int pad=juce::roundToInt(13.f*u),reserve=juce::roundToInt(37.f*u);
+        g.setColour(secondary.withAlpha(.95f));
+        g.setFont(type(9.5f*u*boost,juce::Font::bold));
+        g.drawFittedText("SOUND LIBRARY",pad,juce::roundToInt(3.f*u),bounds.getWidth()-pad-reserve,
                          juce::jmax(8,juce::roundToInt(height*.32f)),
                          juce::Justification::centredLeft,1);
         g.setColour(foreground.withAlpha(down?.79f:1.f));
-        g.setFont(juce::Font(juce::jlimit(11.f,14.f,height*.38f),
-                             juce::Font::bold));
+        g.setFont(type(13.6f*u*boost,juce::Font::bold));
         g.drawFittedText(button.getButtonText(),pad,juce::roundToInt(height*.39f),
-                          bounds.getWidth()-pad-43,
+                          bounds.getWidth()-pad-reserve,
                           juce::jmax(12,juce::roundToInt(height*.53f)),
-                          juce::Justification::centredLeft,1);
+                          juce::Justification::centredLeft,1,.85f);
         return;
     }
     if(id.startsWith("macro-")) {
         g.setColour(button.getToggleState()?foreground:secondary);
-        g.setFont(juce::Font(juce::jlimit(9.f,11.f,float(bounds.getHeight())*.43f),
+        g.setFont(type(11.f*float(bounds.getHeight())/25.f*compactTextBoost(float(bounds.getHeight())/25.f),
                              button.getToggleState()?juce::Font::bold:juce::Font::plain));
         g.drawFittedText(button.getButtonText(),bounds.reduced(3,2),
                          juce::Justification::centred,1);
         return;
     }
     if(id.startsWith("mode-")) {
-        g.setColour(button.getToggleState()?foreground:secondary.brighter(.26f));
-        g.setFont(juce::Font(juce::jlimit(10.f,11.8f,float(bounds.getHeight())*.42f),
+        g.setColour(button.getToggleState()?foreground:(themeIndex==2?secondary.darker(.18f):secondary.brighter(.26f)));
+        g.setFont(type(12.4f*float(bounds.getHeight())/29.f*compactTextBoost(float(bounds.getHeight())/29.f),
                             button.getToggleState()?juce::Font::bold:juce::Font::plain));
         g.drawFittedText(button.getButtonText(),bounds.reduced(8,2),
                          juce::Justification::centred,1);
@@ -661,7 +740,7 @@ void FlangLookAndFeel::drawButtonText(juce::Graphics& g,
 }
 
 juce::Font FlangLookAndFeel::getPopupMenuFont() {
-    return juce::Font(11.0f);
+    return type(12.f);
 }
 void FlangLookAndFeel::drawPopupMenuBackground(juce::Graphics&g,int w,int h) {
     g.setGradientFill(juce::ColourGradient(
@@ -677,8 +756,9 @@ void FlangLookAndFeel::drawPopupMenuSectionHeader(juce::Graphics&g,
         const juce::Rectangle<int>& area,const juce::String& title) {
     g.setColour(recess.withAlpha(.80f));
     g.fillRect(area.reduced(1,2));
-    g.setColour(accent.withAlpha(.90f));
-    g.setFont(juce::Font(9.2f,juce::Font::bold));
+    const auto ink=themeIndex==2?accent.interpolatedWith(foreground,.60f):accent;
+    g.setColour(ink.withAlpha(.96f));
+    g.setFont(type(10.3f,juce::Font::bold));
     g.drawFittedText(title.toUpperCase(),area.reduced(14,1),
                      juce::Justification::centredLeft,1);
 }
@@ -692,21 +772,22 @@ void FlangLookAndFeel::drawPopupMenuItem(juce::Graphics&g,
         return;
     }
     const auto inner=area.reduced(5,1);
+    const auto ink=themeIndex==2?accent.interpolatedWith(foreground,.58f):accent;
     if(highlighted&&enabled) {
-        g.setColour(accent.withAlpha(.13f));
+        g.setColour(ink.withAlpha(.13f));
         g.fillRoundedRectangle(inner.toFloat(),4.f);
-        g.setColour(accent.withAlpha(.88f));
+        g.setColour(ink.withAlpha(.88f));
         g.fillRoundedRectangle(float(inner.getX()),float(inner.getY()+4),
                                2.f,float(std::max(1,inner.getHeight()-8)),1.f);
     }
     juce::Colour fg=overrideColour?*overrideColour:foreground;
     if(!enabled)fg=fg.withAlpha(.38f);
     g.setColour(fg);
-    g.setFont(juce::Font(10.8f,highlighted?juce::Font::bold:juce::Font::plain));
+    g.setFont(type(12.f,highlighted?juce::Font::bold:juce::Font::plain));
     g.drawFittedText(caption,area.withTrimmedLeft(28).withTrimmedRight(20),
                      juce::Justification::centredLeft,1);
     if(ticked) {
-        g.setColour(accent);
+        g.setColour(ink);
         g.fillEllipse(float(area.getX()+11),float(area.getCentreY()-3),6.f,6.f);
     }
     if(submenu) {
@@ -714,13 +795,13 @@ void FlangLookAndFeel::drawPopupMenuItem(juce::Graphics&g,
         const float ax=float(area.getRight()-13),ay=float(area.getCentreY());
         arrow.startNewSubPath(ax-3,ay-4);arrow.lineTo(ax+1,ay);
         arrow.lineTo(ax-3,ay+4);
-        g.setColour(accent.withAlpha(.8f));g.strokePath(arrow,juce::PathStrokeType(1.6f));
+        g.setColour(ink.withAlpha(.9f));g.strokePath(arrow,juce::PathStrokeType(1.6f));
     }
 }
 void FlangLookAndFeel::getIdealPopupMenuItemSize(
         const juce::String& text,bool separator,int,int& width,int& height) {
-    width=separator?30:juce::jmax(172,juce::roundToInt(juce::Font(10.8f).getStringWidthFloat(text))+48);
-    height=separator?7:24;
+    width=separator?30:juce::jmax(196,juce::GlyphArrangement::getStringWidthInt(type(12.f,juce::Font::bold),text)+52);
+    height=separator?7:27;
 }
 void FlangLookAndFeel::drawCornerResizer(juce::Graphics& g,int width,int height,
                                           bool hovered,bool dragging) {
@@ -790,8 +871,11 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
         knobs[i].setComponentID("tone-"+juce::String(i));
         addAndMakeVisible(knobs[i]);
         label(knobLabels[i],i==0?"FEEDBACK":i==1?"TONE":i==2?"OUTPUT":"COLOR");
+        knobLabels[i].setComponentID("knob-label-"+juce::String(i));
         addAndMakeVisible(knobLabels[i]);
         knobs[i].onValueChange=[this,i] {
+            const auto value=juce::String(juce::roundToInt(knobs[i].getValue()*100.))+"%";
+            knobLabels[i].getProperties().set("valueText",value);knobLabels[i].repaint();
             knobs[i].setTooltip(knobLabels[i].getText()+" : "+juce::String(knobs[i].getValue(),2));
         };
         knobs[i].onDragStart=[this,i] {knobDragStart[size_t(i)]=knobs[i].getValue();};
@@ -973,9 +1057,7 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
             }
             menu.addSubMenu(groups[group],sounds,true);
         }
-        menu.showMenuAsync(juce::PopupMenu::Options()
-                             .withTargetComponent(&preset).withMinimumWidth(201)
-                             .withMaximumNumColumns(1),
+        menu.showMenuAsync(popupOptions(preset,*this),
             [safeEditor](int result){
                 if(safeEditor&&result>=1&&result<=int(presets.size())) {
                     safeEditor->processor.applyFactoryPreset(result-1);
@@ -992,39 +1074,38 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
         menu.addItem(1,"Effect enabled",true,powered);
         const auto* enhanced=processor.parameters.getRawParameterValue("enhancedMotion");
         menu.addItem(66,"Enhanced Motion (Flanger / Dimension)",true,enhanced&&enhanced->load(std::memory_order_relaxed)>.5f);
+        menu.addSeparator();
+        // Short top-level menu; keep raw import/export and window choices
+        // in their own clearly named sections at every screen size.
+        juce::PopupMenu chorusMenu;chorusMenu.setLookAndFeel(&skin);
+        chorusMenu.addItem(68,"Import FL preset / raw state...");
+        chorusMenu.addItem(67,"Reset to Chorus default");
+        chorusMenu.addItem(69,"Export Chorus raw state...");
+        menu.addSubMenu("Chorus settings",chorusMenu);
 #if defined(SKELLFLANG_RAW_ENGINE)
-        menu.addSeparator();
-        menu.addSectionHeader("FLANGUS SETTINGS");
-
-        menu.addItem(61,"Reset eight raw controls to defaults");
-        menu.addItem(62,"Enter exact raw integers...");
-        menu.addItem(63,"Import FL preset / raw settings...");
-        menu.addItem(64,"Export original 32-byte record...");
-        menu.addItem(65,"Export SFLG v1...");
+        juce::PopupMenu flangusMenu;flangusMenu.setLookAndFeel(&skin);
+        flangusMenu.addItem(63,"Import FL preset / raw state...");
+        flangusMenu.addItem(61,"Reset to Flangus default");
+        flangusMenu.addItem(62,"Enter exact raw integers...");
+        flangusMenu.addSeparator();
+        flangusMenu.addItem(64,"Export original 32-byte record...");
+        flangusMenu.addItem(65,"Export SFLG v1...");
+        menu.addSubMenu("Flangus settings",flangusMenu);
 #endif
-        menu.addSeparator();
-        menu.addSectionHeader("CHORUS SETTINGS");
-        menu.addItem(67,"Reset native Chorus");
-        menu.addItem(68,"Import FL preset / Chorus raw record...");
-        menu.addItem(69,"Export Chorus raw record...");
-        menu.addSeparator();
-        menu.addSectionHeader("WINDOW SIZE");
+        juce::PopupMenu sizes;sizes.setLookAndFeel(&skin);
         const char* names[]{"Compact - 540 px","Comfort - 720 px",
                             "Large - 900 px","Studio - 1080 px"};
         const int widths[]{540,720,900,1080};
         for(int i=0;i<4;++i)
-            menu.addItem(10+i,names[i],true,juce::roundToInt(getWidth())==widths[i]);
-        menu.addSeparator();
-        menu.addSectionHeader("SKELLWORLD");
-        menu.addItem(50,processor.worldLink.requested()
-            ? "Leave SkellWorld" : "Join SkellWorld");
-        menu.addItem(51,processor.worldLink.online()
+            sizes.addItem(10+i,names[i],true,getWidth()==widths[i]);
+        menu.addSubMenu("Window size",sizes);
+        juce::PopupMenu world;world.setLookAndFeel(&skin);
+        world.addItem(50,processor.worldLink.requested()?"Leave SkellWorld":"Join SkellWorld");
+        world.addItem(51,processor.worldLink.online()
             ? ("Connected - "+juce::String(processor.worldLink.peerCount())+" peers")
-            : (processor.worldLink.requested()?"Connecting to local hub":"Offline - opt in to connect"),
-            false,false);
-        menu.showMenuAsync(juce::PopupMenu::Options()
-                               .withTargetComponent(&settings).withMinimumWidth(201)
-                               .withMaximumNumColumns(1),
+            : (processor.worldLink.requested()?"Connecting to local hub":"Offline - opt in to connect"),false,false);
+        menu.addSubMenu("SkellWorld",world);
+        menu.showMenuAsync(popupOptions(settings,*this),
             [safeEditor](int item){
                 if(!safeEditor)return;
 #if defined(SKELLFLANG_RAW_ENGINE)
@@ -1095,10 +1176,10 @@ void SkellFlangAudioProcessorEditor::resized() {
        int(processor.parameters.state.getProperty("uiWidth",540))!=currentWidth)
         processor.parameters.state.setProperty("uiWidth",currentWidth,nullptr);
     const float scale=currentWidth/float(baseW);
-    const auto faderFont=juce::jlimit(9.3f,12.f,12.f*scale);
-    const auto knobFont=juce::jlimit(9.f,11.5f,11.5f*scale);
-    for(auto& text:faderLabels)text.setFont(juce::Font(faderFont));
-    for(auto& text:knobLabels)text.setFont(juce::Font(knobFont));
+    const auto faderFont=11.8f*scale*compactTextBoost(scale);
+    const auto knobFont=11.2f*scale*compactTextBoost(scale);
+    for(auto& text:faderLabels)text.setFont(type(faderFont));
+    for(auto& text:knobLabels)text.setFont(type(knobFont));
     auto place=[scale](juce::Component& c,int x,int y,int w,int h){
         c.setBounds(juce::roundToInt(x*scale),juce::roundToInt(y*scale),
                     juce::roundToInt(w*scale),juce::roundToInt(h*scale));
@@ -1106,10 +1187,10 @@ void SkellFlangAudioProcessorEditor::resized() {
     // Same overall instrument-rack layout, with three primary tone knobs.
     // Four contextual macro parameters remain available by selection.
     place(skull,17,12,40,35);
-    place(preset,399,12,195,34);
+    place(preset,350,12,244,34);
     place(settings,658,13,36,32);
     for(int i=0;i<5;++i)
-        place(tabs[size_t(i)],27+i*138,77,111,29);
+        place(tabs[size_t(i)],20+i*139,77,124,29);
     place(order,25,169,52,142);
     for(int i=0;i<7;++i) {
         place(faders[size_t(i)],93+i*62,169,49,142);
@@ -1117,12 +1198,12 @@ void SkellFlangAudioProcessorEditor::resized() {
     }
     for(int i=0;i<2;++i) {
         const int x=143+i*106;
-        place(knobs[size_t(i)],x,363,59,59);
-        place(knobLabels[size_t(i)],x-6,426,71,17);
+        place(knobs[size_t(i)],x,363,59,55);
+        place(knobLabels[size_t(i)],x-12,420,83,24);
     }
     for(int i=3;i<7;++i) {
-        place(knobs[size_t(i)],618,363,64,63);
-        place(knobLabels[size_t(i)],604,427,92,17);
+        place(knobs[size_t(i)],618,363,64,55);
+        place(knobLabels[size_t(i)],604,420,92,24);
     }
     for(int i=0;i<4;++i) {
         const int column=i%2, row=i/2;
@@ -1187,6 +1268,8 @@ void SkellFlangAudioProcessorEditor::bindRawControls(bool native) {
                 control->setTooltip(juce::String(skellflang::rawsettings::names[k])+" : "+juce::String(raw)+" raw / "+juce::String(physical));
                 control->repaint();
             } else control->setTooltip(juce::String(skellflang::rawsettings::names[k])+" : "+juce::String(control->getValue(),2));
+            if(shownChorus||shownRaw){const float scale=getWidth()/float(baseW);
+                repaint(juce::roundToInt(113.f*scale),juce::roundToInt(383.f*scale),juce::roundToInt(581.f*scale),juce::roundToInt(52.f*scale));}
         };
         slider.onValueChange();slider.repaint();
     }
@@ -1282,9 +1365,16 @@ void SkellFlangAudioProcessorEditor::bindClassicMacros(bool classic) {
             auto& control=knobs[k+3];
             if(shownChorus) {
                 const int raw=juce::roundToInt(control.getValue());
-                control.setTooltip(juce::String(skellflang::classicchorus::names[k+8])+" : "+juce::String(raw)+" raw / "+
-                    juce::String(skelly::fruitychorusfx::paramText(int(k+8),float(raw)/float(skellflang::classicchorus::maximum[k+8]))));
-            } else control.setTooltip(knobLabels[k+3].getText()+" : "+juce::String(control.getValue(),2));
+                const auto physical=juce::String(skelly::fruitychorusfx::paramText(int(k+8),float(raw)/float(skellflang::classicchorus::maximum[k+8])));
+                knobLabels[k+3].getProperties().set("valueText",physical);
+                control.setTooltip(juce::String(skellflang::classicchorus::names[k+8])+" : "+juce::String(raw)+" raw / "+physical);
+            } else {
+                knobLabels[k+3].getProperties().set("valueText",juce::String(juce::roundToInt(control.getValue()*100.))+"%");
+                control.setTooltip(knobLabels[k+3].getText()+" : "+juce::String(control.getValue(),2));
+            }
+            knobLabels[k+3].repaint();
+            if(shownChorus){const float scale=getWidth()/float(baseW);
+                repaint(juce::roundToInt(113.f*scale),juce::roundToInt(383.f*scale),juce::roundToInt(240.f*scale),juce::roundToInt(52.f*scale));}
         };
         slider.onValueChange();
     }
@@ -1365,6 +1455,10 @@ void SkellFlangAudioProcessorEditor::updateMode() {
     if(preset.getButtonText()!=presetName)preset.setButtonText(presetName);
     const bool modeChanged=selected!=shownMode;
     const bool layersChanged=layers!=shownLayers;
+    const auto* powerValue=processor.parameters.getRawParameterValue("power");
+    const bool powered=!powerValue||powerValue->load(std::memory_order_relaxed)>.5f;
+    const bool powerChanged=shownPower!=powered;
+    shownPower=powered;
     int activeCount=0;
     for(bool on:layers)if(on)++activeCount;
     // This is deliberately not enabled in legacy project mode. The button
@@ -1373,7 +1467,7 @@ void SkellFlangAudioProcessorEditor::updateMode() {
     if(editNext.isVisible()!=canAdvance)
         editNext.setVisible(canAdvance);
     if(modeChanged)updateEditChevronBounds();
-    if(!modeChanged&&!layersChanged&&!nativeChanged&&!chorusChanged&&theme==shownTheme)return;
+    if(!modeChanged&&!layersChanged&&!nativeChanged&&!chorusChanged&&!powerChanged&&theme==shownTheme)return;
     shownLayers=layers;
     shownMode=selected;
     shownTheme=theme;
@@ -1427,11 +1521,11 @@ void SkellFlangAudioProcessorEditor::updateMode() {
     for(int i=0;i<4;++i) {
         const auto* macroName=chorus?skellflang::classicchorus::shortNames[size_t(8+i)]:knobNames[selected][i];
         label(knobLabels[size_t(3+i)],macroName);
-        knobLabels[size_t(3+i)].setFont(juce::Font(
+        knobLabels[size_t(3+i)].setFont(type(
             juce::jlimit(9.f,11.f,11.f*getWidth()/float(baseW))));
         knobLabels[size_t(3+i)].setColour(juce::Label::textColourId,skin.secondary);
         macroTabs[size_t(i)].setButtonText(macroName);
-        if(chorus)knobs[size_t(3+i)].onValueChange();
+        knobs[size_t(3+i)].onValueChange();
     }
     shape.setVisible(!native&&!chorus);sync.setVisible(!native&&!chorus);
     for(std::size_t k=0;k<2;++k){knobs[k].setVisible(!native&&!chorus);knobLabels[k].setVisible(!native&&!chorus);}
@@ -1478,8 +1572,8 @@ void SkellFlangAudioProcessorEditor::timerCallback() {
     // Only the waveform changes, not the panel labels and controls.
     repaint(juce::roundToInt(552*s),juce::roundToInt(162*s),
             juce::roundToInt(141*s),juce::roundToInt(102*s));
-    repaint(0,juce::roundToInt(485*s),getWidth(),
-            std::max(1,getHeight()-juce::roundToInt(485*s)));
+    repaint(0,juce::roundToInt(479*s),getWidth(),
+            std::max(1,getHeight()-juce::roundToInt(479*s)));
 }
 void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     const float s=getWidth()/float(baseW);
@@ -1537,23 +1631,23 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     // The clickable vector skull lives in the header; no duplicate ornament.
     const auto glow=skin.themeIndex==2
         ?skin.accent.interpolatedWith(skin.foreground,.40f):skin.accent;
-    g.setColour(skin.foreground);g.setFont(juce::Font(20.f,juce::Font::bold));
+    g.setColour(skin.foreground);g.setFont(type(20.f,juce::Font::bold));
     g.drawText("SKELL-FLANG",74,8,245,29,juce::Justification::centredLeft);
     // Avoid mint-on-ivory low contrast in Bone without changing effect
     // identity colours used by active layer buttons and the signal trace.
     const auto subtitleInk=skin.themeIndex==2
         ? skin.accent.interpolatedWith(skin.foreground,.62f):glow;
-    g.setColour(subtitleInk.withAlpha(.96f));g.setFont(juce::Font(10.8f));
+    g.setColour(subtitleInk.withAlpha(.96f));g.setFont(type(10.8f));
     g.drawText("BEND THE BONES  /  MODULATION ENGINE",76,34,244,12,
                juce::Justification::centredLeft);
 
     const float typeBoost=compactTextBoost(s);
     g.setColour(skin.foreground.withAlpha(.91f));
-    g.setFont(juce::Font(10.5f*typeBoost,juce::Font::bold));
+    g.setFont(type(10.5f*typeBoost,juce::Font::bold));
     g.drawText("01  /  CONTROL DECK",27,130,170,16,juce::Justification::left);
     g.setColour(skin.secondary);
-    g.setFont(juce::Font(10.5f*typeBoost));
-    g.drawFittedText(shownChorus?"DELAY":"VOICES",24,316,54,20,juce::Justification::centred,1);
+    g.setFont(type(10.5f*typeBoost));
+    g.drawFittedText(shownChorus?"DELAY":native?"ORDER":"VOICES",24,316,54,20,juce::Justification::centred,1);
     g.drawText("02  /  SIGNAL",550,130,143,16,juce::Justification::left);
 
     // Small technical divider motifs make the layout distinctive, not busy.
@@ -1604,21 +1698,29 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     g.strokePath(signal,juce::PathStrokeType(1.35f));
     g.restoreState();
 
-    g.setColour(skin.secondary);g.setFont(juce::Font(10.5f*typeBoost));
+    g.setColour(skin.secondary);g.setFont(type(10.5f*typeBoost));
     const juce::String annotation=shownMode==5
         ? ("PITCH  "+juce::String(processor.meters.pitch.load(std::memory_order_relaxed),1)+" Hz")
         : ("EDIT  /  "+juce::String(modes[std::clamp(shownMode,0,7)]));
-    g.drawText(annotation,554,316,142,16,juce::Justification::left);
+    g.drawText(shownPower?annotation:juce::String("BYPASSED"),554,316,142,16,juce::Justification::left);
     g.setColour(skin.secondary.withAlpha(.90f));
-    g.setFont(juce::Font(10.5f*typeBoost,juce::Font::bold));
-    g.drawText((native||shownChorus)?"NATIVE / RAW":"WAVE",556,274,136,13,juce::Justification::left);
+    g.setFont(type(10.5f*typeBoost,juce::Font::bold));
+    g.drawText((native||shownChorus)?"ENGINE":"WAVE",556,274,136,13,juce::Justification::left);
+    if(native||shownChorus) {
+        // A passive native-engine status strip, deliberately not a dropdown.
+        g.setColour(skin.recess);g.fillRoundedRectangle(553.f,289.f,143.f,23.f,4.f);
+        g.setColour(skin.outline);g.drawRoundedRectangle(553.f,289.f,143.f,23.f,4.f,.75f);
+        g.setColour(glow.withAlpha(.9f));g.fillEllipse(561.f,298.f,4.f,4.f);
+        g.setColour(skin.foreground.withAlpha(.9f));g.setFont(type(10.1f*typeBoost));
+        g.drawFittedText(shownChorus?"CLASSIC 3-LFO":"SIGNED STEREO",572,291,119,19,juce::Justification::centredLeft,1,.82f);
+    }
 
     // Every parameter is available without entering a separate MOD page.
     g.setColour(skin.secondary);
-    g.setFont(juce::Font(10.5f*typeBoost,juce::Font::bold));
+    g.setFont(type(10.5f*typeBoost,juce::Font::bold));
     g.drawFittedText((native||shownChorus)?"03 / ENGINE":"03 / TONE",27,367,84,15,
                      juce::Justification::centredLeft,1);
-    g.setFont(juce::Font(10.2f*typeBoost));
+    g.setFont(type(10.2f*typeBoost));
     g.drawFittedText((native||shownChorus)?"NATIVE":"ESSENTIALS",27,394,92,13,
                      juce::Justification::centredLeft,1);
     // Separate the three always-visible tone knobs from one focused character
@@ -1626,7 +1728,7 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     g.setColour(skin.outline);
     g.drawLine(372.f,365.f,372.f,440.f,.9f);
     g.setColour(skin.secondary);
-    g.setFont(juce::Font(10.f*typeBoost,juce::Font::bold));
+    g.setFont(type(10.f*typeBoost,juce::Font::bold));
     // The label and edit arrow track each other even when 540px text grows.
     const int drawnMode=std::clamp(shownMode,0,7);
     const auto focusedTitle=juce::String(characterTitle(drawnMode));
@@ -1635,13 +1737,31 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
                      juce::Justification::centredLeft,1);
     g.setColour(skin.accent.withAlpha(.78f));
     g.fillRoundedRectangle(383.f,373.f,32.f,1.2f,.6f);
-    if(native){g.setColour(skin.secondary);g.setFont(juce::Font(11.5f));g.drawFittedText("SIGNED DRY / WET     •     1–9 VOICES\nHover for units   /   Settings for exact entry",383,383,307,48,juce::Justification::centredLeft,2);}
-    if(native||shownChorus){
-        g.setColour(skin.secondary);g.setFont(juce::Font(10.5f*typeBoost,juce::Font::bold));
-        g.drawFittedText(shownChorus?"CLASSIC / 3 LFO":"NATIVE / UP TO 18 VOICES",114,381,237,15,juce::Justification::centredLeft,1);
-        g.setFont(juce::Font(10.f*typeBoost));
-        g.drawFittedText(shownChorus?"Free-running modulation":"Independent dry / wet",114,401,237,15,juce::Justification::centredLeft,1);
+    const auto engineReadout=[&](int x,int width,const juce::String& caption,const juce::String& value) {
+        g.setColour(skin.recess.withAlpha(.82f));g.fillRoundedRectangle(float(x),384.f,float(width),49.f,5.f);
+        g.setColour(skin.outline.withAlpha(.82f));g.drawRoundedRectangle(float(x),384.f,float(width),49.f,5.f,.8f);
+        g.setColour(skin.secondary);g.setFont(type(9.3f*typeBoost,juce::Font::bold));
+        g.drawFittedText(caption,x+7,389,width-14,13,juce::Justification::centredLeft,1,.82f);
+        g.setColour(subtitleInk);g.setFont(type(13.6f*typeBoost,juce::Font::bold));
+        g.drawFittedText(value,x+7,405,width-14,22,juce::Justification::centredLeft,1,.76f);
+    };
+    if(shownChorus) {
+        const auto state=processor.classicChorusSettings();
+        const auto parameter=[&](int k){return juce::String(skelly::fruitychorusfx::paramText(k,float(state[size_t(k)])/float(skellflang::classicchorus::maximum[size_t(k)])));};
+        engineReadout(114,111,"CROSSOVER",parameter(9).toUpperCase());
+        engineReadout(235,117,"SIGNAL MIX",parameter(11)=="on"?"WET ONLY":"DRY + WET");
     }
+#if defined(SKELLFLANG_RAW_ENGINE)
+    if(native) {
+        const auto state=processor.rawFlangusSettings();
+        const auto parameter=[&](int k){const auto i=size_t(k);return juce::String(skell::flangusfx::paramText(k,float(state[i]-skellflang::rawsettings::minimum[i])/float(skellflang::rawsettings::maximum[i]-skellflang::rawsettings::minimum[i])));};
+        engineReadout(114,111,"DELAY VOICES",juce::String(2*state[0]));
+        engineReadout(235,117,"BASE DELAY",parameter(3));
+        engineReadout(383,94,"CROSS",parameter(5));
+        engineReadout(485,98,"DRY GAIN",parameter(6));
+        engineReadout(591,102,"WET GAIN",parameter(7));
+    }
+#endif
     g.setColour(skin.outline);
     g.fillRoundedRectangle(27.f,446.f,669.f,1.f,.5f);
     // A selected button is the effect being EDITED, not the entire audible
@@ -1657,19 +1777,22 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     }
     const auto* stackParam=processor.parameters.getRawParameterValue("layerMode");
     const bool stackEnabled=stackParam&&stackParam->load(std::memory_order_relaxed)>.5f;
-    const juce::String description=shownChorusUnavailable?juce::String("CHORUS BYPASS / 32-192 kHz REQUIRED"):unavailable?juce::String("FLANGUS BYPASS / 32-192 kHz REQUIRED"):native?juce::String("FLANGUS / NATIVE ENGINE  |  ")+names:shownChorus?juce::String("CLASSIC CHORUS  |  ")+names:stackEnabled
-        ? ("LAYERS  "+juce::String(count)+"/5     "+names)
-        : ("LEGACY MODE  /  "+juce::String(modes[std::clamp(shownMode,0,7)]));
-    g.setColour(glow.withAlpha(skin.themeIndex==2?.92f:.86f));
+    const juce::String description=shownChorusUnavailable?juce::String("CHORUS BYPASS / 32-192 kHz REQUIRED"):
+        unavailable?juce::String("FLANGUS BYPASS / 32-192 kHz REQUIRED"):
+        stackEnabled&&count>1?("LAYERS  "+juce::String(count)+"/5  |  "+names):
+        native?juce::String("FLANGUS  /  NATIVE ENGINE"):
+        shownChorus?juce::String("CHORUS  /  CLASSIC 3-LFO ENGINE"):
+        stackEnabled?names+"  /  SOLO":("LEGACY MODE  /  "+juce::String(modes[std::clamp(shownMode,0,7)]));
+    g.setColour((shownPower?glow:skin.secondary).withAlpha(skin.themeIndex==2?.92f:.86f));
     g.fillEllipse(29.f,461.3f,5.f,5.f);
     g.setColour(skin.foreground.withAlpha(.89f));
-    g.setFont(juce::Font(11.2f*typeBoost,juce::Font::bold));
-    g.drawFittedText(description,42,453,652,24,
+    g.setFont(type(11.2f*typeBoost,juce::Font::bold));
+    g.drawFittedText(shownPower?description:juce::String("BYPASSED  |  ")+names,42,453,652,24,
                      juce::Justification::centredLeft,1);
     // Tempo/PDC/CPU describe the whole plugin, not just the edited effect.
     // Shorter copy also improves readability at the 540-pixel editor minimum.
     g.setColour(skin.secondary.withAlpha(.98f));
-    g.setFont(juce::Font(11.5f*typeBoost));
+    g.setFont(type(11.5f*typeBoost));
     g.drawFittedText("TEMPO  /  "+
                      juce::String(processor.meters.bpm.load(std::memory_order_relaxed),1)+
                      " BPM   /   PDC "+juce::String(processor.getLatencySamples())+
@@ -1679,8 +1802,8 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
 }
 
 juce::Font FlangLookAndFeel::getTextButtonFont(juce::TextButton&,int height) {
-    return juce::Font(juce::jlimit(10.f,15.f,float(height)*.45f));
+    return type(juce::jlimit(10.f,15.f,float(height)*.45f));
 }
 juce::Font FlangLookAndFeel::getComboBoxFont(juce::ComboBox& box) {
-    return juce::Font(juce::jlimit(10.f,14.f,float(box.getHeight())*.46f));
+    return type(juce::jlimit(10.f,14.f,float(box.getHeight())*.46f));
 }

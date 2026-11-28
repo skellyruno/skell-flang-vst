@@ -38,11 +38,13 @@ void doubleClick(juce::TextButton* b,const char* error){
 }
 
 int main(int argc,char** argv){
-    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false;
+    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false,offscreenAudit=false,menusOnly=false;
     juce::String capturePath="build/ui-smoke";
     for(int i=1;i<argc;++i){
         const juce::String arg(argv[i]);
         if(arg=="--full")full=true;
+        else if(arg=="--audit") {full=true;offscreenAudit=true;}
+        else if(arg=="--menus")menusOnly=true;
         else if(arg=="--native")nativeOnly=true;
         else if(arg=="--no-capture")noCapture=true;
         else if(arg=="--monitor")monitorOnly=true;
@@ -56,6 +58,37 @@ int main(int argc,char** argv){
         std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
         verify(editor!=nullptr,"Actual editor was not created");
         editor->setVisible(true);
+        if(menusOnly) {
+            const auto output=juce::File::isAbsolutePath(capturePath)?juce::File(capturePath):juce::File::getCurrentWorkingDirectory().getChildFile(capturePath);
+            verify(output.createDirectory().wasOk(),"Cannot create menu capture folder");
+            auto* settings=byID(*editor,"settings");auto* preset=byID(*editor,"preset");auto* skull=byID(*editor,"skull");
+            verify(settings&&preset&&skull,"Missing popup trigger");
+            int shots=0;
+            for(int theme:{0,1,2}) {
+                processor.applyFactoryPreset(16);
+                editor->setSize(720,500);
+                auto* look=dynamic_cast<FlangLookAndFeel*>(&editor->getLookAndFeel());
+                for(int i=0;i<3&&look->themeIndex!=theme;++i)click(skull,"Cannot set menu theme");
+                click(skull,"refresh");click(skull,"refresh");click(skull,"refresh");
+                for(int menu:{0,1}) {
+                    click(menu==0?preset:settings,"Cannot open actual popup");
+                    auto* popup=juce::Component::getCurrentlyModalComponent();
+                    verify(popup&&popup->getWidth()>150&&popup->getHeight()>100,"Real popup was not created");
+                    auto shot=popup->createComponentSnapshot(popup->getLocalBounds(),true);
+                    verify(skellcore::ui::headless::writePng(shot,output.getChildFile(juce::String(menu==0?"preset-":"settings-")+juce::String(theme)+".png")),"Menu snapshot failed");++shots;
+                    // Real keyboard selection expands the Chorus submenu in each menu.
+                    const int steps=menu==0?2:3;
+                    for(int i=0;i<steps;++i)popup->keyPressed(juce::KeyPress(juce::KeyPress::downKey));
+                    popup->keyPressed(juce::KeyPress(juce::KeyPress::rightKey));
+                    auto* sub=juce::Component::getCurrentlyModalComponent();
+                    verify(sub&&sub!=popup&&sub->getWidth()>150,"Real submenu was not opened");
+                    shot=sub->createComponentSnapshot(sub->getLocalBounds(),true);
+                    verify(skellcore::ui::headless::writePng(shot,output.getChildFile(juce::String(menu==0?"preset-chorus-":"settings-chorus-")+juce::String(theme)+".png")),"Submenu snapshot failed");++shots;
+                    juce::PopupMenu::dismissAllActiveMenus();
+                }
+            }
+            std::cout<<shots<<" genuine popup/submenu snapshots\n";return 0;
+        }
         if(monitorOnly) {
             using Clock=std::chrono::steady_clock;
             auto set=[&](const char* id,float value) {
@@ -156,7 +189,7 @@ int main(int argc,char** argv){
         // Quick4 captures the *actual* JUCE component tree offscreen, like
         // Mini/Master: no X11 desktop peer (some Linux/Xvfb stacks reject the
         // X_ChangeProperty atom). The full legacy host test still uses a peer.
-        if(full) {
+        if(full&&!offscreenAudit) {
             editor->addToDesktop(0);
             verify(editor->isShowing(),"Editor needs a native peer for real screenshots");
         }
@@ -306,8 +339,8 @@ int main(int argc,char** argv){
                "Sound library selector must be legible and clear of settings");
         for(const auto* name:names) {
             auto* tab=findButton(*editor,name);
-            verify(tab && tab->getHeight()<=24 && tab->getWidth()<=85,
-                   "Effect mode selector is no longer the compact design");
+            verify(tab && tab->getHeight()>=20 && tab->getHeight()<=24 && tab->getWidth()>=90 && tab->getWidth()<=95,
+                   "Effect selector must retain its compact-height expanded hit area");
         }
         verify(byID(*editor,"mod")==nullptr && findButton(*editor,"MOD")==nullptr &&
                findButton(*editor,"BACK")==nullptr,
@@ -688,6 +721,18 @@ int main(int argc,char** argv){
             }
             const bool native=processor.rawFlangusRequested();
             const bool classic=int(processor.parameters.getRawParameterValue("mode")->load())==0;
+            for(const char* id:{"fader-order","fader-depth","fader-speed","fader-delay","fader-spread","fader-cross","fader-dry","fader-wet"}){
+                auto* slider=dynamic_cast<juce::Slider*>(editor->findChildWithID(id));
+                if(!slider){errors.add("Missing calibrated fader");continue;}
+                const auto r=look->getSliderLayout(*slider).sliderBounds;
+                if(r.getY()<slider->getHeight()*.22f||r.getBottom()>slider->getHeight()*.80f||r.getHeight()<slider->getHeight()*.40f)
+                    errors.add("Fader travel does not fit calibrated well: "+juce::String(id));
+            }
+            for(int k:{0,1,3,4,5,6}){
+                auto* label=editor->findChildWithID("knob-label-"+juce::String(k));
+                if(label&&label->isVisible()&&label->getProperties().getWithDefault("valueText","").toString().isEmpty())
+                    errors.add("Visible dial has no numerical value");
+            }
             if(count<(native?13:classic?17:21))errors.add("Too few visible controls");
             if(editNext->isVisible()) {
                 const float scale=editor->getWidth()/720.f;
@@ -698,9 +743,9 @@ int main(int argc,char** argv){
                     "FLANGUS","DIMENSION"};
                 const float boosted=juce::jmap(
                     juce::jlimit(.75f,1.f,scale),.75f,1.f,1.18f,1.f);
-                const float labelWidth=juce::Font(10.f*boosted,juce::Font::bold)
-                    .getStringWidthFloat("CHARACTER / "+
-                        juce::String(allModes[juce::jlimit(0,7,focused)]));
+                const float labelWidth=juce::GlyphArrangement::getStringWidth(
+                    juce::Font(juce::FontOptions(10.f*boosted,juce::Font::bold).withMetricsKind(juce::TypefaceMetricsKind::legacy)),
+                    "CHARACTER / "+juce::String(allModes[juce::jlimit(0,7,focused)]));
                 const float gap=editNext->getX()/scale-(383.f+labelWidth);
                 if(gap<4.f||gap>14.f)
                     errors.add("Edit arrow detached from the CHARACTER title");

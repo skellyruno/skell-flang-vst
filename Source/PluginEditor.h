@@ -17,9 +17,11 @@ public:
     juce::Colour secondary=juce::Colour::fromRGB(143,169,164);
     juce::Colour outline=juce::Colour::fromRGB(33,54,51);
     juce::Colour recess=juce::Colour::fromRGB(8,17,19);
+    juce::Slider::SliderLayout getSliderLayout(juce::Slider&) override;
     void drawLinearSlider(juce::Graphics&,int,int,int,int,float,float,float,
                           const juce::Slider::SliderStyle,juce::Slider&) override;
     void drawRotarySlider(juce::Graphics&,int,int,int,int,float,float,float,juce::Slider&) override;
+    void drawLabel(juce::Graphics&,juce::Label&) override;
     void drawButtonBackground(juce::Graphics&,juce::Button&,const juce::Colour&,
                               bool,bool) override;
     void drawButtonText(juce::Graphics&,juce::TextButton&,bool,bool) override;
@@ -107,6 +109,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerLink,syncLink;
     juce::TextButton preset{"INIT"}, settings{""}, skull{""};
     float headerLevel=0.f;
+    bool shownPower=true;
     int theme=0;
     int shownMode=-1;
     int shownTheme=-1;
