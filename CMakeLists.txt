@@ -32,13 +32,23 @@ target_link_libraries(SkellFlang PRIVATE SkellCore::DSP SkellCore::UI)
 # CI-only editor/render smoke target. Not a standalone audio plugin; the
 # distribution artifact includes VST3 only.
 option(SKELLFLANG_BUILD_UI_SMOKE "Build the JUCE editor smoke-test program" OFF)
+# Reuse the plugin's compiled JUCE modules rather than compiling a second
+# standalone application with conflicting JUCE_STANDALONE_APPLICATION flags.
+function(skellflang_host_test name)
+  add_executable(${name} ${ARGN})
+  target_compile_features(${name} PRIVATE cxx_std_17)
+  target_include_directories(${name} PRIVATE "$<TARGET_PROPERTY:SkellFlang,INCLUDE_DIRECTORIES>" "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+  target_compile_definitions(${name} PRIVATE "$<TARGET_PROPERTY:SkellFlang,COMPILE_DEFINITIONS>")
+  target_link_libraries(${name} PRIVATE SkellFlang)
+  set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${name}_artefacts/$<CONFIG>")
+endfunction()
 if(SKELLFLANG_BUILD_UI_SMOKE)
-  juce_add_console_app(SkellFlangUiSmoke PRODUCT_NAME "Skell-Flang UI Smoke")
-  juce_generate_juce_header(SkellFlangUiSmoke)
-  target_sources(SkellFlangUiSmoke PRIVATE tests/test_ui_host.cpp)
-  target_compile_features(SkellFlangUiSmoke PRIVATE cxx_std_17)
-  target_compile_definitions(SkellFlangUiSmoke PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-  target_link_libraries(SkellFlangUiSmoke PRIVATE SkellFlang SkellCore::UIRenderer juce::juce_audio_utils juce::juce_gui_extra)
+  skellflang_host_test(SkellFlangUiSmoke tests/test_ui_host.cpp)
+  skellflang_host_test(SkellFlangMultiBench tests/bench_multi_instance.cpp tests/allocation_probe.cpp)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    skellflang_host_test(SkellFlangHeapAudit tests/test_host_heap.cpp tests/heap_probe.cpp)
+    target_compile_options(SkellFlangHeapAudit PRIVATE -fno-builtin)
+  endif()
 endif()
 
 
@@ -87,4 +97,24 @@ target_include_directories(SkellFlang PUBLIC "${SKELL_CHORUS_SOURCE_DIR}")
 
 if(MSVC)
   set_source_files_properties("${SKELL_CHORUS_SOURCE_DIR}/ChorusFx.cpp" PROPERTIES COMPILE_OPTIONS "/fp:strict")
+endif()
+
+# Mandatory recovered Flanger, compiled into the same production VST3.
+target_sources(SkellFlang PRIVATE Source/NativeFlanger/FlangerRT.cpp Source/NativeFlangerPath.h)
+target_compile_definitions(SkellFlang PUBLIC SKELLFLANG_NATIVE_FLANGER=1)
+if(MSVC)
+  set_source_files_properties(Source/NativeFlanger/FlangerRT.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+endif()
+
+# Optional test-only baseline. Never compiles the previous engine into VST3.
+set(SKELLFLANG_BENCH_BASELINE_SOURCE_DIR "" CACHE PATH "Checkout of the previous processor for paired benchmarking")
+if(SKELLFLANG_BENCH_BASELINE_SOURCE_DIR)
+  set(old_src "${CMAKE_CURRENT_BINARY_DIR}/paired-baseline/Source")
+  file(COPY "${SKELLFLANG_BENCH_BASELINE_SOURCE_DIR}/Source" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/paired-baseline")
+  file(READ "${old_src}/PluginProcessor.cpp" baseline)
+  string(REPLACE "#include \"PluginEditor.h\"" "" baseline "${baseline}")
+  string(REPLACE "return new SkellFlangAudioProcessorEditor(*this);" "return nullptr;" baseline "${baseline}")
+  string(REPLACE "createPluginFilter()" "createBaselineProcessor()" baseline "${baseline}")
+  file(WRITE "${old_src}/PluginProcessor.cpp" "#undef SKELLFLANG_NATIVE_FLANGER\n#define SkellFlangAudioProcessor BaselineFlangAudioProcessor\n#define skellflang baselineflang\n${baseline}")
+  skellflang_host_test(SkellFlangPairedBench tests/bench_flanger_host.cpp "${old_src}/PluginProcessor.cpp")
 endif()

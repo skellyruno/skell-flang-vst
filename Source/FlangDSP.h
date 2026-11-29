@@ -72,6 +72,33 @@ inline double lfoFrequency(const Controls& p) noexcept {
     const double bpm=std::clamp(std::isfinite(p.bpm)?p.bpm:120.,20.,400.);
     return (bpm/60.)/divisions[index];
 }
+// Shared immutable sine table for modulation only. Construct in prepare(),
+// not in the callback. Linear interpolation has <= 7.36e-8 absolute error
+// (8192 bins); preserve the original continuous phase and modulation rates.
+class MotionSine final {
+public:
+    static const MotionSine& shared() noexcept {static const MotionSine t;return t;}
+    double sample(double cycles) const noexcept {
+        const double x=cycles*size;
+        const int truncated=int(x);
+        const int i=truncated-int(x<double(truncated));
+        const auto k=unsigned(i)&(size-1u);
+        return values[k]+(x-double(i))*(values[(k+1u)&(size-1u)]-values[k]);
+    }
+    std::array<double,2> sinCos(double cycles) const noexcept {
+        const double x=cycles*size;
+        const int truncated=int(x);
+        const int i=truncated-int(x<double(truncated));
+        const auto k=unsigned(i)&(size-1u),c=(k+size/4u)&(size-1u);
+        const double f=x-double(i);
+        return {values[k]+f*(values[(k+1u)&(size-1u)]-values[k]),
+                values[c]+f*(values[(c+1u)&(size-1u)]-values[c])};
+    }
+private:
+    static constexpr unsigned size=8192u;
+    MotionSine() noexcept {for(unsigned i=0;i<size;++i)values[i]=std::sin(2*pi*double(i)/size);}
+    std::array<double,size> values{};
+};
 // Immutable per-instance equal-power gain table: no audio-thread trigonometry.
 class EqualPowerBlend {
 public:
@@ -103,12 +130,12 @@ public:
     // Call once per audio block before nextConstantBlock. The caller must
     // supply one immutable target for this smoother during that block.
     void beginConstantBlock() noexcept {blockState=0;}
-    Controls nextConstantBlock(const Controls& target) noexcept {
+    const Controls& nextConstantBlock(const Controls& target) noexcept {
         if(blockState==2)return state;
-        if(blockState==1)return next(target);
+        if(blockState==1){next(target);return state;}
         const auto before=state;
         const bool wasInitialized=initialized;
-        const auto result=next(target);
+        next(target);
         // If a full one-pole step is already a floating-point fixed point,
         // repeating it with the same target cannot move it on this block.
         bool fixed=wasInitialized&&before.depth==state.depth&&before.speed==state.speed&&
@@ -116,7 +143,7 @@ public:
             before.feedback==state.feedback&&before.tone==state.tone&&before.motionQuality==state.motionQuality;
         for(int i=0;i<4;++i)fixed=fixed&&before.extras[i]==state.extras[i];
         blockState=fixed?2:1;
-        return result;
+        return state;
     }
     Controls next(const Controls& target) noexcept {
         if(!initialized){state=target;initialized=true;}
@@ -145,46 +172,46 @@ private:
 class Delay {
 public:
     void prepare(double rate, double seconds) {
-        data.assign(static_cast<size_t>(std::ceil(rate*seconds)) + 12u, 0.f); head=written=0;
+        capacity=static_cast<int>(std::ceil(rate*seconds))+12;
+        // Three mirrored samples immediately before the logical ring let
+        // all four interpolation taps be read contiguously, including wrap.
+        data.assign(size_t(capacity)+3u,0.f);head=written=0;
     }
     float read(double samples) const noexcept {
-        if(data.empty()) return 0;
-        const double d=std::clamp(std::isfinite(samples)?samples:3.0, 3.0, double(data.size()-4));
-        const int idx=int(d); const float t=float(d-idx);
+        if(capacity==0)return 0.f;
+        const double d=std::clamp(std::isfinite(samples)?samples:3.0,3.0,double(capacity-4));
+        const int idx=int(d);const float t=float(d-idx);
         float a,b,c,e;
-        // The four taps are contiguous except at the ring boundary. On the
-        // normal path, use one index and four loads instead of four wraps.
-        const int first=int(head)-idx+1;
-        if(size_t(idx+2)<=written&&first>=3) {
-            const auto* q=data.data()+first;
+        if(idx+2<=written){
+            int first=head-idx+1;if(first<0)first+=capacity;
+            const float* q=data.data()+3+first;
             a=q[0];b=q[-1];c=q[-2];e=q[-3];
-        } else {
+        }else{
             a=at(idx-1);b=at(idx);c=at(idx+1);e=at(idx+2);
         }
-        const float m0=.5f*(c-a), m1=.5f*(e-b);
-        const float t2=t*t, t3=t2*t;
+        const float m0=.5f*(c-a),m1=.5f*(e-b);
+        const float t2=t*t,t3=t2*t;
         return (2*t3-3*t2+1)*b+(t3-2*t2+t)*m0+(-2*t3+3*t2)*c+(t3-t2)*m1;
     }
     void write(float x) noexcept {
-        if(data.empty()) return;
-        data[head]=std::isfinite(x)?std::clamp(x,-2.f,2.f):0.f;
-        if(++head==data.size())head=0;
-        if(written<data.size())++written;
+        if(capacity==0)return;
+        const float v=std::isfinite(x)?std::clamp(x,-2.f,2.f):0.f;
+        data[size_t(head)+3u]=v;
+        if(head>=capacity-3)data[size_t(head-(capacity-3))]=v;
+        if(++head==capacity)head=0;
+        if(written<capacity)++written;
     }
-    // Logical zero history: constant time on the callback, even at 192 kHz.
-    // Unwritten taps read as zero until a complete new history exists.
+    // Invalidate old storage in O(1); mirrored samples are not read until
+    // their corresponding logical samples have been written again.
     void clear() noexcept {head=written=0;}
 private:
     float at(int lag) const noexcept {
-        // The read lag is always in [2, size-2]. It can wrap at most once,
-        // so avoid a costly integer division/modulo in every interpolated tap.
-        if(size_t(lag)>written)return 0.f;
-        int index=int(head)-lag;
-        if(index<0)index+=int(data.size());
-        return data[size_t(index)];
+        if(lag>written)return 0.f;
+        int index=head-lag;if(index<0)index+=capacity;
+        return data[size_t(index)+3u];
     }
     std::vector<float> data;
-    size_t head=0,written=0;
+    int capacity=0,head=0,written=0;
 };
 class PitchTracker {
 public:
@@ -283,27 +310,30 @@ class EngineBank {
                 lag[ch]=0.;lagReady[ch]=false;
             }
         }
-        float tap(int ch,float input,double delaySamples,const Controls& p,
-                  float transparentInput=0.f,float toneOverride=-1.f,float dcPole=.995f) noexcept {
-            // 3.5 ms one-pole slew prevents fractional-delay zippering on
-            // sudden automation while preserving normal chorus/flanger motion.
+        // Hot stereo voice path. The modern clean-feedback route has no
+        // legacy tanh branch and receives already bounded per-frame controls.
+        template<bool Clean>
+#if defined(_MSC_VER)
+        __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline)) inline
+#else
+        inline
+#endif
+        float tapPrepared(int ch,float input,double delaySamples,float coefficient,
+                          float feedbackGoal,float dcPole,float transparentInput=1.f) noexcept {
             const double goal=std::isfinite(delaySamples)?std::max(3.,delaySamples):3.;
             if(!lagReady[ch]){lag[ch]=goal;lagReady[ch]=true;}
             else lag[ch]+=lagAlpha*(goal-lag[ch]);
             const float d=delay[ch].read(lag[ch]);
             const float hp=d-dcx[ch]+dcPole*dcy[ch];
             dcx[ch]=d;dcy[ch]=hp;
-            const float coefficient=toneOverride>=0.f?toneOverride:(.035f+.86f*bound(p.tone));
             low[ch]+=coefficient*(hp-low[ch]);
-            // Feedback automation is independent of tap-time smoothing.
-            fb[ch]+=(bound(p.feedback,-.9f,.9f)-fb[ch])*fbAlpha;
-            // The old chorus/flanger path tanh-processed the whole input on
-            // every pass, producing audible harmonics even with feedback=0.
-            // Saturate only recirculated feedback for the refreshed engines.
-            // Keep the legacy path exact for Orbit and restored older modes.
+            fb[ch]+=(feedbackGoal-fb[ch])*fbAlpha;
             const float feedback=low[ch]*fb[ch];
             float send;
-            if(transparentInput>=1.f)send=input+feedbackSaturate(feedback);
+            if constexpr(Clean)send=input+feedbackSaturate(feedback);
+            else if(transparentInput>=1.f)send=input+feedbackSaturate(feedback);
             else if(transparentInput<=0.f)send=saturate(input+feedback);
             else {
                 const float old=saturate(input+feedback);
@@ -312,13 +342,26 @@ class EngineBank {
             delay[ch].write(send);
             return d;
         }
+        float tap(int ch,float input,double delaySamples,const Controls& p,
+                  float transparentInput=0.f,float toneOverride=-1.f,float dcPole=.995f) noexcept {
+            const float coefficient=toneOverride>=0.f?toneOverride:(.035f+.86f*bound(p.tone));
+            return tapPrepared<false>(ch,input,delaySamples,coefficient,bound(p.feedback,-.9f,.9f),dcPole,transparentInput);
+        }
     };
     struct Grain {bool active=false;int age=0,duration=1,voice=0;double start=0;};
 public:
     void prepare(double sampleRate) {
-        sr=std::max(8000.0,sampleRate);rateMatched.prepare(sr);
+        sr=std::max(8000.0,sampleRate);rateMatched.prepare(sr);motionSine=&MotionSine::shared();
         for(std::size_t mode=0;mode<voices.size();++mode)
-            if(mode!=0&&mode!=6)for(auto& v:voices[mode])v.prepare(sr);
+            if(mode!=0&&mode!=6
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+               &&mode!=1
+#endif
+            ) {
+                // Vowel uses one voice; Reverse owns separate grain buffers.
+                const size_t count=mode==2?1u:mode==3?0u:voices[mode].size();
+                for(size_t i=0;i<count;++i)voices[mode][i].prepare(sr);
+            }
         for(auto& d:reverse)d.prepare(sr,1.5);
         for(size_t i=0;i<reverseWindow.size();++i){
             const double t=double(i)/double(reverseWindow.size()-1u);
@@ -333,6 +376,9 @@ public:
     // layer fade has finished. Never allocate or reset a still-audible voice.
     void resetMode(int mode) noexcept {
         if(mode<0||mode>7||mode==0||mode==6)return;
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+        if(mode==1)return;
+#endif
         for(auto& v:voices[size_t(mode)])v.reset();
         phase[mode]=continuousPhase[mode]=0.;samples[mode]=0;lfoCache[mode]={};
         if(mode==1)flangerEnvelope=0.f;
@@ -341,9 +387,20 @@ public:
         if(mode==5){tunedDelay.fill(0);keyCacheRoot=keyCacheScale=-1;cachedSpread=-1.;tunedRatio=1.;}
     }
     std::array<float,2> process(int which,float l,float r,const Controls& p) noexcept {
-        const int mode=std::clamp(which,0,7);
+        // Compile the two production generic engines independently so the
+        // compiler can eliminate dormant-mode branches and hoist constants.
+        if(which==4)return processMode<4>(which,l,r,p);
+        if(which==7)return processMode<7>(which,l,r,p);
+        return processMode<-1>(which,l,r,p);
+    }
+    template<int Mode>
+    std::array<float,2> processMode(int which,float l,float r,const Controls& p) noexcept {
+        const int mode=Mode>=0?Mode:std::clamp(which,0,7);
         // Slot 6 is owned exclusively by the native full-mix engine.
         if(mode==0||mode==6)return {0.f,0.f};
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+        if(mode==1)return {0.f,0.f};
+#endif
         const int n=std::clamp(p.order,1,8);
         auto& cache=lfoCache[std::size_t(mode)];
         if(!cache.valid||cache.speed!=p.speed||cache.sync!=p.sync||(p.sync&&cache.bpm!=p.bpm)) {
@@ -362,10 +419,10 @@ public:
         if(continuousPhase[mode]>=100.)continuousPhase[mode]-=100.;
         const float quality=bound(p.motionQuality);
         const auto wave=[&](double ratio,double offset) noexcept {
-            if(quality>=1.f)return std::sin(2*pi*(continuous*ratio+offset));
-            const double old=std::sin(2*pi*(cycle*ratio+offset));
+            if(quality>=1.f)return motionSine->sample(continuous*ratio+offset);
+            const double old=motionSine->sample(cycle*ratio+offset);
             if(quality<=0.f)return old;
-            const double modern=std::sin(2*pi*(continuous*ratio+offset));
+            const double modern=motionSine->sample(continuous*ratio+offset);
             return old+quality*(modern-old);
         };
         if(mode==1) {
@@ -470,6 +527,8 @@ public:
         const float follow=1.8f*env*bound(p.extras[3]);
         Controls coloured=p;
         coloured.tone=bound(p.tone+(p.extras[1]-.5f)*.40f);
+        const float cleanTone=matchedTone>=0.f?matchedTone:.035f+.86f*bound(p.tone);
+        const float feedbackGoal=bound(p.feedback,-.9f,.9f);
         const double dimensionBase=11.+18.*bound(p.delay);
         const double dimensionMotion=(.18+1.8*bound(p.depth))*(.6+.4*bound(p.extras[0]));
         for(int i=0;i<n;++i) {
@@ -486,12 +545,12 @@ public:
                 const float location=n>1 ? float(i)/float(n-1) : .5f;
                 const double offset=double(i)/double(n);
                 const double waveL=wave(.52,offset);
-                const double waveR=quality<=0.f?std::sin(2*pi*(cycle*.58+offset+.33)):wave(.58,offset+.33);
+                const double waveR=quality<=0.f?motionSine->sample(cycle*.58+offset+.33):wave(.58,offset+.33);
                 const double base=dimensionBase;
                 const double motion=dimensionMotion;
                 const double separation=5.*bound(p.spread)*location*bound(p.extras[1]);
-                const float dl=v.tap(0,l,sr*.001*(base+motion*waveL+separation),p,true,matchedTone,matchedDc);
-                const float dr=v.tap(1,r,sr*.001*(base+motion*waveR-separation),p,true,matchedTone,matchedDc);
+                const float dl=v.tapPrepared<true>(0,l,sr*.001*(base+motion*waveL+separation),cleanTone,feedbackGoal,matchedDc);
+                const float dr=v.tapPrepared<true>(1,r,sr*.001*(base+motion*waveR-separation),cleanTone,feedbackGoal,matchedDc);
                 const float tone=matchedDimensionTone;
                 v.air[0]+=tone*(dl-v.air[0]);
                 v.air[1]+=tone*(dr-v.air[1]);
@@ -518,8 +577,8 @@ public:
                     // Cluster the orbiting voices rather than distribute an
                     // entire ring: otherwise high Order cancels pan motion.
                     const double location=n>1?double(i)/double(n-1)-.5:0.;
-                    const double a=2*pi*(cycle+location*.16*bound(p.spread));
-                    const float side=float(std::cos(a)),front=float(std::sin(a))*(1.f-.6f*bound(p.extras[1]));
+                    const auto motion=motionSine->sinCos(cycle+location*.16*bound(p.spread));
+                    const float side=float(motion[1]),front=float(motion[0])*(1.f-.6f*bound(p.extras[1]));
                     const float depth=bound(p.depth);
                     // Finite-slope eased depth: stronger movement at ordinary
                     // factory settings, exactly zero at zero depth.
@@ -549,8 +608,8 @@ public:
                 }
                 // Keep each source channel independent. Summing L+R before
                 // orbiting erased anti-phase stereo and could go completely silent.
-                const float a=v.tap(0,l,d+itd,p,quality)*gainL;
-                const float b=v.tap(1,r,d-itd,p,quality)*gainR;
+                const float a=(quality>=1.f?v.tapPrepared<true>(0,l,d+itd,cleanTone,feedbackGoal,.995f):v.tap(0,l,d+itd,p,quality))*gainL;
+                const float b=(quality>=1.f?v.tapPrepared<true>(1,r,d-itd,cleanTone,feedbackGoal,.995f):v.tap(1,r,d-itd,p,quality))*gainR;
                 v.air[0]+=coeff*(a-v.air[0]);v.air[1]+=coeffR*(b-v.air[1]);
                 outL+=v.air[0]*distanceGain;outR+=v.air[1]*distanceGain;
             }
@@ -609,6 +668,7 @@ private:
     }
     double sr=48000;
     RateMatchedPole rateMatched;
+    const MotionSine* motionSine=&MotionSine::shared();
     std::array<std::array<Voice,8>,8> voices{};
     std::array<Delay,2> reverse{};
     std::array<std::array<Biquad,5>,2> formants{};

@@ -52,7 +52,7 @@ void doubleClick(juce::TextButton* b,const char* error){
 }
 
 int main(int argc,char** argv){
-    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false,offscreenAudit=false,menusOnly=false,liveOnly=false,compareOnly=false;
+    bool full=false,nativeOnly=false,noCapture=false,monitorOnly=false,offscreenAudit=false,menusOnly=false,liveOnly=false,compareOnly=false,desktopInteraction=false;
     std::string compareInput,compareOutput;double compareRate=48000.;
     juce::String capturePath="build/ui-smoke";
     for(int i=1;i<argc;++i){
@@ -64,6 +64,7 @@ int main(int argc,char** argv){
         else if(arg=="--no-capture")noCapture=true;
         else if(arg=="--monitor")monitorOnly=true;
         else if(arg=="--live")liveOnly=true;
+        else if(arg=="--desktop-interaction")desktopInteraction=true;
         else if(arg=="--render-ab"&&i+3<argc){compareOnly=true;compareInput=argv[++i];compareOutput=argv[++i];compareRate=std::stod(argv[++i]);}
         else if(arg=="--output" && i+1<argc)capturePath=argv[++i];
         else {std::cerr<<"Unknown Quick4 argument: "<<arg.toStdString()<<"\n";return 2;}
@@ -75,6 +76,52 @@ int main(int argc,char** argv){
         std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
         verify(editor!=nullptr,"Actual editor was not created");
         editor->setVisible(true);
+        if(desktopInteraction) {
+            // A separate X11 test driver sends actual mouse/keyboard events
+            // through the native window peer; no direct onClick calls here.
+            const auto out=juce::File::isAbsolutePath(capturePath)?juce::File(capturePath):juce::File::getCurrentWorkingDirectory().getChildFile(capturePath);
+            verify(out.createDirectory().wasOk(),"Cannot create desktop interaction output");
+            processor.applyFactoryPreset(0);
+            editor->setName("SkellFlang Desktop QA");editor->setSize(720,500);
+            editor->addToDesktop(juce::ComponentPeer::windowHasTitleBar|juce::ComponentPeer::windowIsResizable);editor->setBounds(100,100,720,500);editor->setVisible(true);editor->toFront(true);
+            verify(editor->getPeer()!=nullptr,"No native window peer");
+            const float initialDelay=processor.parameters.getRawParameterValue("flangerDelay")->load();
+            struct Poll final:juce::Timer {
+                std::function<void()> work;void timerCallback()override{work();}
+            } poll;
+            bool published=false,selected=false,changed=false,menuSeen=false,menuClosed=false;
+            juce::Rectangle<int> lastScreen;int stablePolls=0;
+            const auto start=std::chrono::steady_clock::now();
+            poll.work=[&]{
+                if(!published&&editor->isShowing()){
+                    const auto screen=editor->getScreenBounds();
+                    // Wait for the native peer's asynchronous resize/scale
+                    // negotiation before publishing physical click coordinates.
+                    if(screen!=lastScreen){lastScreen=screen;stablePolls=0;}
+                    else ++stablePolls;
+                    if(stablePolls<12&&std::chrono::steady_clock::now()-start<std::chrono::seconds(4))return;
+                    const auto logical=editor->getBounds();
+                    std::cout<<"Native editor logical bounds "<<logical.toString()<<" screen bounds "<<screen.toString()<<"\n";
+                    juce::String coordinates=juce::String("editor ")+juce::String(screen.getX())+" "+juce::String(screen.getY())+" "+juce::String(screen.getWidth())+" "+juce::String(screen.getHeight())+"\n";
+                    for(const auto* id:{"mode-1","fader-order","settings"})if(auto* component=editor->findChildWithID(id)){
+                        const auto bounds=component->getScreenBounds();
+                        coordinates+=juce::String(id)+" "+juce::String(bounds.getX())+" "+juce::String(bounds.getY())+" "+juce::String(bounds.getWidth())+" "+juce::String(bounds.getHeight())+"\n";
+                    }
+                    published=out.getChildFile("desktop-controls.txt").replaceWithText(coordinates);
+                }
+                selected=selected||(int(processor.parameters.getRawParameterValue("mode")->load())==1&&processor.parameters.getRawParameterValue("layerFlanger")->load()>.5f);
+                changed=changed||(selected&&processor.parameters.getRawParameterValue("flangerDelay")->load()!=initialDelay);
+                const bool modal=juce::Component::getCurrentlyModalComponent()!=nullptr;
+                menuSeen=menuSeen||modal;menuClosed=menuClosed||(menuSeen&&!modal);
+                if((selected&&changed&&menuSeen&&menuClosed)||std::chrono::steady_clock::now()-start>std::chrono::seconds(20)){
+                    poll.stopTimer();juce::MessageManager::getInstance()->stopDispatchLoop();
+                }
+            };
+            poll.startTimer(40);juce::MessageManager::getInstance()->runDispatchLoop();poll.stopTimer();
+            std::cout<<"Native pointer selection="<<selected<<" delay automation="<<changed<<" popup opened="<<menuSeen<<" popup dismissed="<<menuClosed<<"\n";
+            verify(published&&selected&&changed&&menuSeen&&menuClosed,"Actual desktop pointer/keyboard interaction incomplete");
+            return 0;
+        }
         if(compareOnly) {
             // Optional private A/B fixture: identical real stereo float input,
             // factory setup and sample-clock automation on both revisions.
@@ -391,6 +438,9 @@ int main(int argc,char** argv){
             // With two dry-only layers, the full rack is the weighted average
             // of native inverted dry and the other layer's positive dry.
             set("layerFlanger",1);set("dry",1);set("wet",0);
+            // Flanger is now a native full-mix layer: the generic wet/dry
+            // parameters intentionally do not modify its own signed mix.
+            set("flangerDry",5000);set("flangerWet",0);set("flangerCross",0);
             processor.prepareToPlay(48000.,4096);
             for(int i=0;i<4096;++i){nativeAudio.setSample(0,i,.25f);nativeAudio.setSample(1,i,-.5f);}
             processor.processBlock(nativeAudio,noMidi);
@@ -577,11 +627,11 @@ int main(int argc,char** argv){
         legacyPreset(4);
         click(skull,"Refresh Flanger tone controls");
         auto* tone=dynamic_cast<juce::Slider*>(
-            editor->findChildWithID("tone-1"));
+            editor->findChildWithID("tone-3"));
         verify(tone && bool(tone->onDragStart)&&bool(tone->onDragEnd),
                "Tone knob is missing its user-edit callbacks");
         tone->onDragStart();
-        tone->setValue(tone->getValue()>.4? .22 : .81,
+        tone->setValue(tone->getValue()>400? 220 : 810,
                        juce::sendNotificationSync);
         tone->onDragEnd();
         verify(processor.parameters.state.getProperty("presetName")=="CUSTOM",
@@ -838,7 +888,7 @@ int main(int argc,char** argv){
             } else {
                 click(macroSelectors[size_t(selectedMacro)],"Cannot select macro");
                 verify(macroDials[size_t(selectedMacro)]->isVisible(),"Wrong macro dial visibility");
-                verify(wave->isVisible()==(expectedMode!=0)&&sync->isVisible()==(expectedMode!=0),"Wrong waveform/sync visibility");
+                verify(wave->isVisible()==(expectedMode!=0&&expectedMode!=1)&&sync->isVisible()==(expectedMode!=0&&expectedMode!=1),"Wrong waveform/sync visibility");
             }
         };
         options.inspect=[&]{
@@ -855,7 +905,8 @@ int main(int argc,char** argv){
                 ++count;
             }
             const bool native=processor.rawFlangusRequested();
-            const bool classic=int(processor.parameters.getRawParameterValue("mode")->load())==0;
+            const int focusedMode=int(processor.parameters.getRawParameterValue("mode")->load());
+            const bool classic=focusedMode==0||focusedMode==1;
             for(const char* id:{"fader-order","fader-depth","fader-speed","fader-delay","fader-spread","fader-cross","fader-dry","fader-wet"}){
                 auto* slider=dynamic_cast<juce::Slider*>(editor->findChildWithID(id));
                 if(!slider){errors.add("Missing calibrated fader");continue;}
@@ -1038,6 +1089,34 @@ int main(int argc,char** argv){
         }
         verify(processor.meters.confidence.load()>.78f,
                "Legacy tuned tracker lost anti-phase stereo note");
+        // Verify the actual processor, not just the isolated wrapper.
+        {
+            SkellFlangAudioProcessor host;
+            const auto set=[&](const char* id,float v){auto* q=host.parameters.getParameter(id);verify(q!=nullptr,"Missing native control");q->setValueNotifyingHost(q->convertTo0to1(v));};
+            using Path=skellflang::NativeFlangerPath;
+            const Path::State wanted{{0,2000,2000,118,0,0,23,1024,1024,3500,3000,2500}};
+            set("mode",1);set("layerMode",1);set("layerChorus",0);set("layerFlanger",1);set("output",0);
+            for(size_t k=0;k<wanted.size();++k)set(Path::ids[k],float(wanted[k]));
+            verify(host.flangerSettings()==wanted,"Native Flanger parameter binding failed");
+            juce::MemoryBlock saved;host.getStateInformation(saved);host.applyFactoryPreset(0);
+            host.setStateInformation(saved.getData(),int(saved.getSize()));
+            verify(host.flangerSettings()==wanted&&host.parameters.getRawParameterValue("layerFlanger")->load()==1.f,"Native Flanger session recall failed");
+            auto legacy=host.parameters.copyState();legacy.removeProperty("nativeFlangerVersion",nullptr);
+            for(auto id:Path::ids)legacy.removeChild(legacy.getChildWithProperty("id",id),nullptr);
+            juce::MemoryBlock oldState;if(auto xml=legacy.createXml())juce::AudioProcessor::copyXmlToBinary(*xml,oldState);
+            host.setStateInformation(oldState.getData(),int(oldState.getSize()));
+            verify(Path::valid(host.flangerSettings())&&host.flangerSettings()!=wanted,"Legacy Flanger did not migrate");
+            host.setStateInformation(saved.getData(),int(saved.getSize()));
+            for(int sr:{32000,44100,48000,96000,192000}){
+                host.prepareToPlay(sr,64);skelly::flangerfx::Engine reference;reference.prepare(sr);reference.load(wanted);reference.enable();
+                juce::AudioBuffer<float> b(2,64);juce::MidiBuffer midi;
+                float error=0.f;
+                for(int j=0;j<400;++j){std::array<float,128> input{},expected{};for(int k=0;k<64;++k){input[2*k]=.15f*std::sin((j*64+k)*.024f);input[2*k+1]=.12f*std::cos((j*64+k)*.035f);b.setSample(0,k,input[2*k]);b.setSample(1,k,input[2*k+1]);}reference.render(input.data(),expected.data(),64);host.processBlock(b,midi);for(int k=0;k<64;++k)for(int ch=0;ch<2;++ch)error=std::max(error,std::abs(b.getSample(ch,k)-expected[2*k+ch]));}
+                verify(error<1e-6f,("Host native Flanger differs from recovered DSP at "+juce::String(sr)+" Hz: "+juce::String(error,8)).toRawUTF8());
+                verify(host.getLatencySamples()==0,"Native Flanger reported added latency");host.releaseResources();
+            }
+            std::cout<<"Native Flanger: five-rate processor parity, exact raw state recall and legacy migration passed\n";
+        }
         // Host-level regression: restore complete VST3 state and confirm
         // factory mode, preset name and master controls survive save/reload.
         legacyPreset(9);

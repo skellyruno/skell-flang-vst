@@ -50,8 +50,8 @@ public:
     void renderChunk(const float* left,const float* right,int count) noexcept {
         validChunk=false;
         if(!ready||(!target&&rampPosition==0)||!left||count<=0||count>chunkSize)return;
-        for(int i=0;i<count;++i){l[i]=left[i];r[i]=right?right[i]:left[i];}
-        validChunk=adapter.process(l.data(),r.data(),count);validCount=count;
+        for(int i=0;i<count;++i){scratch[2*i]=left[i];scratch[2*i+1]=right?right[i]:left[i];}
+        validChunk=adapter.processInterleaved(scratch.data(),count);validCount=count;
     }
     std::array<float,2> blend(int offset,float inputL,float inputR,float legacyL,float legacyR,float output,float power) noexcept {
         return blendLayer(offset,inputL,inputR,legacyL,legacyR,legacyL,legacyR,output,power,1.f);
@@ -67,14 +67,14 @@ public:
         if(!validChunk||offset<0||offset>=validCount)return {legacyL,legacyR};
         rampPosition=target?std::min(rampLength,rampPosition+1):std::max(0,rampPosition-1);
         if(rampPosition==0||power<=0.f)return {legacyL,legacyR};
-        const float nl=inputL*(1.f-power)+power*output*l[offset];
-        const float nr=inputR*(1.f-power)+power*output*r[offset];
+        const float nl=inputL*(1.f-power)+power*output*scratch[2*offset];
+        const float nr=inputR*(1.f-power)+power*output*scratch[2*offset+1];
         const float amount=float(rampPosition)/float(rampLength);
         return replaceNativeLayer({legacyL,legacyR},{legacyLayerL,legacyLayerR},{nl,nr},fraction,amount);
     }
 private:
     Adapter adapter;
-    std::array<float,chunkSize> l{},r{};
+    std::array<float,2*chunkSize> scratch{};
     int rampPosition=0,rampLength=1,validCount=0;
     bool ready=false,target=false,validChunk=false;
 };

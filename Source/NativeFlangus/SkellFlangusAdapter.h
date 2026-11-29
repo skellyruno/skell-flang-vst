@@ -27,6 +27,15 @@ public:
   if(!ready||!left||!right||left==right||n<0)return false;
   for(int o=0;o<n;){const int m=std::min(512,n-o);for(int i=0;i<m;++i){scratch[2*i]=clean(left[o+i]);scratch[2*i+1]=clean(right[o+i]);}engine.render(scratch.data(),scratch.data(),m);for(int i=0;i<m;++i){left[o+i]=clean(scratch[2*i]);right[o+i]=clean(scratch[2*i+1]);}o+=m;}return true;
  }
+ // In-place interleaved route for the rack; the same clean() boundary as
+ // process(), without redundant planar/interleaved copies.
+ bool processInterleaved(float* samples,int n) noexcept {
+  if(!ready||!samples||n<0||n>512)return false;
+  for(int i=0;i<2*n;++i)samples[i]=clean(samples[i]);
+  engine.render(samples,samples,n);
+  for(int i=0;i<2*n;++i)samples[i]=clean(samples[i]);
+  return true;
+ }
  static constexpr int latencySamples() noexcept{return 0;}
 private:
  static float clean(float x) noexcept {return std::isfinite(x)&&std::abs(x)>=1e-30f?x:0.f;}

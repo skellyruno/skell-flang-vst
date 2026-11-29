@@ -1,0 +1,6 @@
+# Native Flanger
+Recovered from the owner's supplied `skell dsp2.txt`, SHA-256 `9fcd7012d4c917821480bb5be934733fffdfad7404ed0a29cf2bec5798d22532`, section 3 (skelly-SHARE-main reconstruction). The owner confirmed on 2026-11-28 that the code is Skelly-licensed and requested integrated use, not a separate engine trial. Existing AGPL-3.0 source notices remain intact; no new third-party redistribution rights or vendor parity are asserted. The recovered DSP source bytes are retained. NativeFlangerPath supplies the production host integration and smoothing. No private recordings or original preset files are included.
+
+Production uses `FlangerRT.cpp`: the original per-instance LFO table rebuild is replaced by the same fixed-point products calculated from shared immutable tables. `Flanger.cpp` remains unchanged for independent reference tests only; the VST3 links exactly one implementation. Existing notices remain intact.
+
+The release-stabilization revision also invalidates the delay history in constant time at enable/reset, with zero substitution for unwritten ring entries. The untouched recovered reference remains in the independent test target only; randomized reference tests still compare the complete output exactly.

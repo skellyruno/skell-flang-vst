@@ -69,6 +69,18 @@ jobs:
           $test = Get-ChildItem build -Recurse -File -Filter '*UiSmoke.exe' | Select-Object -First 1
           & $test.FullName --monitor
           if ($LASTEXITCODE -ne 0) { throw "Recording stability validation failed ($LASTEXITCODE)" }
+      - name: Multi-instance processor automation and allocation regression
+        shell: pwsh
+        run: |
+          $test = Get-ChildItem build -Recurse -File -Filter '*MultiBench.exe' | Select-Object -First 1
+          if (-not $test) { throw 'Multi-instance test program was not built' }
+          & $test.FullName --quick | Tee-Object -FilePath build/multi-instance.csv
+          if ($LASTEXITCODE -ne 0) { throw "Multi-instance functional regression failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Skell-Flang-Multi-Instance-Measurements
+          path: build/multi-instance.csv
+          if-no-files-found: error
       - name: Host and editor validation (pluginval)
         uses: Tracktion/pluginval/validate@v2.0.0-beta3
         with:

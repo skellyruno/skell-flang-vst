@@ -66,7 +66,9 @@ private:
     void bindClassicMacros(bool);
     void chooseClassicFile(bool);
     void applyClassicSettings(const skellflang::classicchorus::State&);
-    bool shownChorus=false,shownChorusUnavailable=false;
+    bool shownChorus=false,shownChorusUnavailable=false,shownFlanger=false;
+    void chooseFlangerFile(bool);
+    void applyFlangerSettings(const skellflang::NativeFlangerPath::State&);
     std::unique_ptr<juce::FileChooser> classicFileChooser;
     void updateEditChevronBounds();
     void markPresetCustom();

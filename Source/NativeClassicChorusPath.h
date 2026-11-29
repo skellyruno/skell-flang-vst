@@ -41,7 +41,7 @@ public:
         int off=0;
         while(off<n){
             if(clock==0)update();
-            const int count=std::min(n-off,16-clock);
+            const int count=current==desired?n-off:std::min(n-off,16-clock);
             engine.render(scratch.data()+2*off,scratch.data()+2*off,count);
             elapsed=std::min(duration,elapsed+count);clock=(clock+count)%16;off+=count;
         }

@@ -183,3 +183,16 @@ if(TARGET flang-raw-path AND EXISTS "${SKELLY_FLANGUS_SOURCE_DIR}/FlangusRT.cpp"
   endif()
   add_test(NAME flang-native-history COMMAND flang-native-history)
 endif()
+
+configure_file(../Source/NativeFlanger/Flanger.h "${CMAKE_CURRENT_BINARY_DIR}/FlangerReference.h" COPYONLY)
+add_executable(flang-native-flanger test_native_flanger.cpp allocation_probe.cpp flanger_reference.cpp ../Source/NativeFlanger/FlangerRT.cpp)
+target_include_directories(flang-native-flanger PRIVATE ../Source "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(flang-native-flanger PRIVATE cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(flang-native-flanger PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME flang-native-flanger COMMAND flang-native-flanger)
+
+add_executable(flang-motion-sine test_motion_sine.cpp)
+target_compile_features(flang-motion-sine PRIVATE cxx_std_17)
+add_test(NAME flang-motion-sine COMMAND flang-motion-sine)

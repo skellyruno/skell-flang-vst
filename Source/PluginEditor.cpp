@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "FLPresetImport.h"
+#include "FlangerPreset.h"
 #include "FLFactoryPresets.h"
 #include <charconv>
 #include <algorithm>
@@ -1073,7 +1074,7 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
         const bool powered=active&&active->load(std::memory_order_relaxed)>.5f;
         menu.addItem(1,"Effect enabled",true,powered);
         const auto* enhanced=processor.parameters.getRawParameterValue("enhancedMotion");
-        menu.addItem(66,"Enhanced Motion (Flanger / Dimension)",true,enhanced&&enhanced->load(std::memory_order_relaxed)>.5f);
+        menu.addItem(66,"Enhanced Motion (Dimension)",true,enhanced&&enhanced->load(std::memory_order_relaxed)>.5f);
         menu.addSeparator();
         // Short top-level menu; keep raw import/export and window choices
         // in their own clearly named sections at every screen size.
@@ -1082,6 +1083,11 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
         chorusMenu.addItem(67,"Reset to Chorus default");
         chorusMenu.addItem(69,"Export Chorus raw state...");
         menu.addSubMenu("Chorus settings",chorusMenu);
+        juce::PopupMenu flangerMenu;flangerMenu.setLookAndFeel(&skin);
+        flangerMenu.addItem(70,"Import FL preset / raw state...");
+        flangerMenu.addItem(71,"Reset to Flanger default");
+        flangerMenu.addItem(72,"Export Flanger raw state...");
+        menu.addSubMenu("Flanger settings",flangerMenu);
 #if defined(SKELLFLANG_RAW_ENGINE)
         juce::PopupMenu flangusMenu;flangusMenu.setLookAndFeel(&skin);
         flangusMenu.addItem(63,"Import FL preset / raw state...");
@@ -1108,6 +1114,8 @@ SkellFlangAudioProcessorEditor::SkellFlangAudioProcessorEditor(SkellFlangAudioPr
         menu.showMenuAsync(popupOptions(settings,*this),
             [safeEditor](int item){
                 if(!safeEditor)return;
+                if(item==70||item==72){safeEditor->chooseFlangerFile(item==72);return;}
+                if(item==71){safeEditor->applyFlangerSettings(skellflang::NativeFlangerPath::defaults);return;}
 #if defined(SKELLFLANG_RAW_ENGINE)
                 if(item==61){safeEditor->applyRawSettings(skellflang::rawsettings::defaults);return;}
                 if(item==62){safeEditor->openRawEntry();return;}
@@ -1238,16 +1246,23 @@ void SkellFlangAudioProcessorEditor::bindRawControls(bool native) {
         auto& slider=k==0?order:faders[k-1];
         auto& link=k==0?orderLink:faderLinks[k-1];
         link.reset();
-        const auto* id=shownChorus?skellflang::classicchorus::ids[k]:native?skellflang::RawFlangusPath::ids[k]:legacyIds[k];
-        slider.getProperties().set("rawFlangus",native||shownChorus);
+        const auto fi=size_t(skellflang::NativeFlangerPath::lanes[k]);
+        const auto* id=shownFlanger?skellflang::NativeFlangerPath::ids[fi]:shownChorus?skellflang::classicchorus::ids[k]:native?skellflang::RawFlangusPath::ids[k]:legacyIds[k];
+        slider.getProperties().set("rawFlangus",native||shownChorus||shownFlanger);
         slider.getProperties().remove("displayValue");
-        if(k>0)faderLabels[k-1].setText(shownChorus?skellflang::classicchorus::shortNames[k]:lanes[k-1],juce::dontSendNotification);
+        if(k>0)faderLabels[k-1].setText(shownFlanger?skellflang::NativeFlangerPath::shortNames[fi]:shownChorus?skellflang::classicchorus::shortNames[k]:lanes[k-1],juce::dontSendNotification);
         link=std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor.parameters,id,slider);
         if(auto* param=processor.parameters.getParameter(id))
             slider.setDoubleClickReturnValue(true,param->convertFrom0to1(param->getDefaultValue()));
         auto* control=&slider;
-        slider.onValueChange=[this,control,k] {
-            if(shownChorus) {
+        slider.onValueChange=[this,control,k,fi] {
+            if(shownFlanger) {
+                const auto raw=juce::roundToInt(control->getValue());
+                const auto value=juce::String(skelly::flangerfx::paramText(int(fi),float(raw)/float(skellflang::NativeFlangerPath::maximum[fi])));
+                control->getProperties().set("displayValue",value.replace(" ",""));
+                control->setTooltip(juce::String(skelly::flangerfx::paramName(int(fi)))+" : "+value);
+                control->repaint();
+            } else if(shownChorus) {
                 const int raw=juce::roundToInt(control->getValue());
                 const auto physical=k==1?juce::String(5.f*raw/5000.f,2)+" ms":juce::String(skelly::fruitychorusfx::paramText(int(k),float(raw)/float(skellflang::classicchorus::maximum[k])));
                 juce::String compact=physical;
@@ -1268,7 +1283,7 @@ void SkellFlangAudioProcessorEditor::bindRawControls(bool native) {
                 control->setTooltip(juce::String(skellflang::rawsettings::names[k])+" : "+juce::String(raw)+" raw / "+juce::String(physical));
                 control->repaint();
             } else control->setTooltip(juce::String(skellflang::rawsettings::names[k])+" : "+juce::String(control->getValue(),2));
-            if(shownChorus||shownRaw){const float scale=getWidth()/float(baseW);
+            if(shownChorus||shownRaw||shownFlanger){const float scale=getWidth()/float(baseW);
                 repaint(juce::roundToInt(113.f*scale),juce::roundToInt(383.f*scale),juce::roundToInt(581.f*scale),juce::roundToInt(52.f*scale));}
         };
         slider.onValueChange();slider.repaint();
@@ -1357,13 +1372,18 @@ void SkellFlangAudioProcessorEditor::bindClassicMacros(bool classic) {
     const char* oldIds[]{"extra0","extra1","extra2","extra3"};
     for(std::size_t k=0;k<4;++k) {
         auto& slider=knobs[k+3];auto& link=knobLinks[k+3];link.reset();
-        const auto* id=classic?skellflang::classicchorus::ids[k+8]:oldIds[k];
+        const auto fi=size_t(skellflang::NativeFlangerPath::macros[k]);
+        const auto* id=shownFlanger?skellflang::NativeFlangerPath::ids[fi]:classic?skellflang::classicchorus::ids[k+8]:oldIds[k];
         link=std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor.parameters,id,slider);
         if(auto* q=processor.parameters.getParameter(id))
             slider.setDoubleClickReturnValue(true,q->convertFrom0to1(q->getDefaultValue()));
-        slider.onValueChange=[this,k] {
+        slider.onValueChange=[this,k,fi] {
             auto& control=knobs[k+3];
-            if(shownChorus) {
+            if(shownFlanger){
+                const auto value=juce::String(skelly::flangerfx::paramText(int(fi),float(control.getValue())/float(skellflang::NativeFlangerPath::maximum[fi])));
+                knobLabels[k+3].getProperties().set("valueText",value);
+                control.setTooltip(juce::String(skelly::flangerfx::paramName(int(fi)))+" : "+value);
+            } else if(shownChorus) {
                 const int raw=juce::roundToInt(control.getValue());
                 const auto physical=juce::String(skelly::fruitychorusfx::paramText(int(k+8),float(raw)/float(skellflang::classicchorus::maximum[k+8])));
                 knobLabels[k+3].getProperties().set("valueText",physical);
@@ -1420,6 +1440,38 @@ void SkellFlangAudioProcessorEditor::chooseClassicFile(bool save) {
         safe->applyClassicSettings(state);
     });
 }
+void SkellFlangAudioProcessorEditor::applyFlangerSettings(const skellflang::NativeFlangerPath::State& s) {
+    if(!skellflang::NativeFlangerPath::valid(s))return;
+    for(size_t k=0;k<s.size();++k)if(auto* q=processor.parameters.getParameter(skellflang::NativeFlangerPath::ids[k])){
+        q->beginChangeGesture();q->setValueNotifyingHost(q->convertTo0to1(float(s[k])));q->endChangeGesture();
+    }
+    markPresetCustom();
+}
+void SkellFlangAudioProcessorEditor::chooseFlangerFile(bool save) {
+    if(classicFileChooser)return;
+    auto initial=juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("Flanger.bin");
+    classicFileChooser=std::make_unique<juce::FileChooser>(save?"Export Flanger settings":"Import Flanger settings",initial,save?"*.bin":"*.fst;*.bin");
+    juce::Component::SafePointer<SkellFlangAudioProcessorEditor> safe(this);
+    const int flags=save?(juce::FileBrowserComponent::saveMode|juce::FileBrowserComponent::canSelectFiles|juce::FileBrowserComponent::warnAboutOverwriting):(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectFiles);
+    classicFileChooser->launchAsync(flags,[safe,save](const juce::FileChooser& chooser){
+        if(!safe)return;auto file=chooser.getResult();juce::MessageManager::callAsync([safe]{if(safe)safe->classicFileChooser.reset();});
+        if(file==juce::File{})return;
+        auto fail=[](const juce::String& reason){juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,"Flanger settings",reason);};
+        if(save){
+            if(!file.hasFileExtension("bin")){fail("Choose a .bin file.");return;}
+            std::array<std::uint8_t,52> record{};record[0]=1;const auto state=safe->processor.flangerSettings();
+            for(size_t k=0;k<state.size();++k)for(size_t b=0;b<4;++b)record[4+4*k+b]=std::uint8_t(std::uint32_t(state[k])>>(8*b));
+            if(!file.replaceWithData(record.data(),record.size()))fail("Could not write Flanger raw state.");return;
+        }
+        const bool fst=file.hasFileExtension("fst");
+        if((!fst&&!file.hasFileExtension("bin"))||file.getSize()<=0||file.getSize()>(fst?juce::int64(skellflang::flpreset::maximumBytes):52)){fail("Choose an FL .fst or 52-byte Flanger raw record.");return;}
+        juce::MemoryBlock bytes;skellflang::NativeFlangerPath::State state{};
+        if(!file.loadFileAsData(bytes)){fail("Could not read settings.");return;}
+        if(fst){auto status=skellflang::flangerpreset::decodeFST(bytes.getData(),bytes.getSize(),state);if(status!=skellflang::flpreset::Error::none){fail(skellflang::flpreset::message(status));return;}}
+        else if(!skellflang::flangerpreset::decodeRaw(bytes.getData(),bytes.getSize(),state)){fail("Invalid Flanger raw record.");return;}
+        safe->applyFlangerSettings(state);
+    });
+}
 void SkellFlangAudioProcessorEditor::updateMode() {
     const auto* raw=processor.parameters.getRawParameterValue("mode");
     const int selected=std::clamp(raw?int(raw->load(std::memory_order_relaxed)):0,0,7);
@@ -1428,7 +1480,9 @@ void SkellFlangAudioProcessorEditor::updateMode() {
     const bool chorus=selected==0;
     const bool chorusUnavailable=chorus&&processor.classicChorusStatus()==0;
     const bool chorusChanged=chorus!=shownChorus||chorusUnavailable!=shownChorusUnavailable;
-    const bool rebindChorus=chorus!=shownChorus;
+    const bool flanger=selected==1;
+    const bool rebindChorus=chorus!=shownChorus||flanger!=shownFlanger;
+    shownFlanger=flanger;
     shownChorus=chorus;shownChorusUnavailable=chorusUnavailable;
     if(rebindChorus)bindClassicMacros(chorus);
 #if defined(SKELLFLANG_RAW_ENGINE)
@@ -1519,7 +1573,7 @@ void SkellFlangAudioProcessorEditor::updateMode() {
     // Host automation still updates all four macros, even if not visible.
     if(modeChanged)selectedMacro=0;
     for(int i=0;i<4;++i) {
-        const auto* macroName=chorus?skellflang::classicchorus::shortNames[size_t(8+i)]:knobNames[selected][i];
+        const auto* macroName=flanger?skellflang::NativeFlangerPath::shortNames[size_t(skellflang::NativeFlangerPath::macros[size_t(i)])]:chorus?skellflang::classicchorus::shortNames[size_t(8+i)]:knobNames[selected][i];
         label(knobLabels[size_t(3+i)],macroName);
         knobLabels[size_t(3+i)].setFont(type(
             juce::jlimit(9.f,11.f,11.f*getWidth()/float(baseW))));
@@ -1527,8 +1581,8 @@ void SkellFlangAudioProcessorEditor::updateMode() {
         macroTabs[size_t(i)].setButtonText(macroName);
         knobs[size_t(3+i)].onValueChange();
     }
-    shape.setVisible(!native&&!chorus);sync.setVisible(!native&&!chorus);
-    for(std::size_t k=0;k<2;++k){knobs[k].setVisible(!native&&!chorus);knobLabels[k].setVisible(!native&&!chorus);}
+    shape.setVisible(!native&&!chorus&&!flanger);sync.setVisible(!native&&!chorus&&!flanger);
+    for(std::size_t k=0;k<2;++k){knobs[k].setVisible(!native&&!chorus&&!flanger);knobLabels[k].setVisible(!native&&!chorus&&!flanger);}
     for(auto& tab:macroTabs)tab.setVisible(!native);
     updateMacroSelection();
     repaint();
@@ -1671,7 +1725,7 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("01  /  CONTROL DECK",27,130,170,16,juce::Justification::left);
     g.setColour(skin.secondary);
     g.setFont(type(10.5f*typeBoost));
-    g.drawFittedText(shownChorus?"DELAY":native?"ORDER":"VOICES",24,316,54,20,juce::Justification::centred,1);
+    g.drawFittedText((shownChorus||shownFlanger)?"DELAY":native?"ORDER":"VOICES",24,316,54,20,juce::Justification::centred,1);
     g.drawText("02  /  SIGNAL",550,130,143,16,juce::Justification::left);
 
     // Small technical divider motifs make the layout distinctive, not busy.
@@ -1727,23 +1781,23 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText(shownPower?annotation:juce::String("BYPASSED"),554,316,142,16,juce::Justification::left);
     g.setColour(skin.secondary.withAlpha(.90f));
     g.setFont(type(10.5f*typeBoost,juce::Font::bold));
-    g.drawText((native||shownChorus)?"ENGINE":"WAVE",556,274,136,13,juce::Justification::left);
-    if(native||shownChorus) {
+    g.drawText((native||shownChorus||shownFlanger)?"ENGINE":"WAVE",556,274,136,13,juce::Justification::left);
+    if(native||shownChorus||shownFlanger) {
         // A passive native-engine status strip, deliberately not a dropdown.
         g.setColour(skin.recess);g.fillRoundedRectangle(553.f,289.f,143.f,23.f,4.f);
         g.setColour(skin.outline);g.drawRoundedRectangle(553.f,289.f,143.f,23.f,4.f,.75f);
         g.setColour(glow.withAlpha(.9f));g.fillEllipse(561.f,298.f,4.f,4.f);
         g.setColour(skin.foreground.withAlpha(.9f));g.setFont(type(10.1f*typeBoost));
-        g.drawFittedText(shownChorus?"CLASSIC 3-LFO":"SIGNED STEREO",572,291,119,19,juce::Justification::centredLeft,1,.82f);
+        g.drawFittedText(shownFlanger?"NATIVE FLANGER":shownChorus?"CLASSIC 3-LFO":"SIGNED STEREO",572,291,119,19,juce::Justification::centredLeft,1,.82f);
     }
 
     // Every parameter is available without entering a separate MOD page.
     g.setColour(skin.secondary);
     g.setFont(type(10.5f*typeBoost,juce::Font::bold));
-    g.drawFittedText((native||shownChorus)?"03 / ENGINE":"03 / TONE",27,367,84,15,
+    g.drawFittedText((native||shownChorus||shownFlanger)?"03 / ENGINE":"03 / TONE",27,367,84,15,
                      juce::Justification::centredLeft,1);
     g.setFont(type(10.2f*typeBoost));
-    g.drawFittedText((native||shownChorus)?"NATIVE":"ESSENTIALS",27,394,92,13,
+    g.drawFittedText((native||shownChorus||shownFlanger)?"NATIVE":"ESSENTIALS",27,394,92,13,
                      juce::Justification::centredLeft,1);
     // Separate the three always-visible tone knobs from one focused character
     // macro. Four selector pads keep every existing DSP parameter reachable.
@@ -1767,6 +1821,12 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
         g.setColour(subtitleInk);g.setFont(type(13.6f*typeBoost,juce::Font::bold));
         g.drawFittedText(value,x+7,405,width-14,22,juce::Justification::centredLeft,1,.76f);
     };
+    if(shownFlanger) {
+        const auto state=processor.flangerSettings();
+        const auto parameter=[&](int k){return juce::String(skelly::flangerfx::paramText(k,float(state[size_t(k)])/float(skellflang::NativeFlangerPath::maximum[size_t(k)])));};
+        engineReadout(114,111,"LFO RATE",parameter(2));
+        engineReadout(235,117,"FEEDBACK",parameter(6));
+    }
     if(shownChorus) {
         const auto state=processor.classicChorusSettings();
         const auto parameter=[&](int k){return juce::String(skelly::fruitychorusfx::paramText(k,float(state[size_t(k)])/float(skellflang::classicchorus::maximum[size_t(k)])));};
@@ -1804,6 +1864,7 @@ void SkellFlangAudioProcessorEditor::paint(juce::Graphics& g) {
         stackEnabled&&count>1?("LAYERS  "+juce::String(count)+"/5  |  "+names):
         native?juce::String("FLANGUS  /  NATIVE ENGINE"):
         shownChorus?juce::String("CHORUS  /  CLASSIC 3-LFO ENGINE"):
+        shownFlanger?juce::String("FLANGER  /  NATIVE ENGINE"):
         stackEnabled?names+"  /  SOLO":("LEGACY MODE  /  "+juce::String(modes[std::clamp(shownMode,0,7)]));
     g.setColour((shownPower?glow:skin.secondary).withAlpha(skin.themeIndex==2?.92f:.86f));
     g.fillEllipse(29.f,461.3f,5.f,5.f);

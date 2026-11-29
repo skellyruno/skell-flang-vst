@@ -118,3 +118,7 @@ Release tests now include portable SW1 protocol rejection/mailbox tests and real
 - Kept the separate, branded popup-menu styling and all Windows/SkellCore/SkellWorld behaviors.
 - SkellCore native editor-render suite expanded to **70 screenshots** covering 5 effects x 4 sizes x 2 morph states, 5 effects x two alternate full themes and 5 effects x four character selectors. Added exact visibility, no-overlap, click action and skull-vs-macro tests.
 - UI-only patch, so Orbit and other DSP mode output are unchanged; physical FL Studio testing remains the acceptance gate.
+
+## Latest release-readiness audit (2026-11-28)
+
+See [release-readiness audit](docs/RELEASE_READINESS_2026-11-28.md). Native Flanger consolidated; sustained callback deadlines and Windows/FL Studio validation remain release blockers.

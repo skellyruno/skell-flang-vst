@@ -180,7 +180,7 @@ struct Engine::Impl
     bool deterministicGainRamp = false;
     float spread = 0.0f, lastSpread = 0.0f;
     long long size = 0; // FL's delay-line size in bytes (its changes clear the line)
-    int maxd = 0;
+    int maxd = 0, maxTapAge = 0;
     std::array<Voice, maxVoices> v {};
     int count = 0;
     float dry = 0, wet = 0, dryState = 0, wetL = 0, wetR = 0;
@@ -234,6 +234,9 @@ struct Engine::Impl
             v[(std::size_t) i] = Voice {}; // new voices of a longer list start zeroed (their phase too)
         count = cnt;
         float mx = 0.0f, sum = 0.0f;
+        // Conservative upper bound on the parabolic delay for every phase.
+        // Compute only when structural parameters change, not on each tap.
+        double maxTap = 0.0;
         const float fsr = (float) (44100.0 / (double) fs);
         for (int i = 0; i < cnt; ++i)
         {
@@ -278,6 +281,11 @@ struct Engine::Impl
             u.s8 = (float) (dd / 2147483648.0);
             u.s9 = (float) dd;
             u.s10 = (float) (dd / 2.0);
+            // t*(s9-|t|) <= s9^2/4 for the signed 32-bit phase range.
+            // Bound negative t separately in case rounded coefficients extend it.
+            const double boundT = std::max(double(u.s10), std::abs(2147483648.0 * double(u.s8) - double(u.s10)));
+            const double upper = double(u.center) + std::max(double(u.s9)*double(u.s9)*.25, boundT*std::max(0.0,boundT-double(u.s9)));
+            maxTap = std::max(maxTap, upper);
         }
         const float gsum = (float) (std::exp ((double) (1.0f - 1.0f / sum) * ln1001) - 1.0) / 1000.0f;
         const float nm = (1.0f - gsum) * 1.0f;
@@ -287,6 +295,9 @@ struct Engine::Impl
             v[(std::size_t) i].gr = v[(std::size_t) i].gr * nm;
         }
         maxd = (int) std::llrint ((double) mx) + 8;
+        // Extra whole samples cover rounding and the second interpolation tap.
+        maxTapAge = std::isfinite(maxTap) && maxTap >= 0.0 && maxTap < double(cap)
+            ? int(std::ceil(maxTap)) + 2 : cap;
         const long long sz = ((long long) block + std::max (maxd, 1)) * 8;
         const bool resized = sz != size;
         size = sz;
@@ -371,7 +382,7 @@ struct Engine::Impl
         validFrames = std::min (cap, validFrames + n);
         if (count > 0)
         {
-            if (validFrames == cap) voices<true> (n);
+            if (validFrames == cap || validFrames >= n + maxTapAge) voices<true> (n);
             else voices<false> (n);
         }
         else
