@@ -1,0 +1,22 @@
+# Release-readiness audit — 2026-11-28
+
+**Development candidate only. Release gate NOT passed.** Baseline: local b9033c7 (native recovered Flanger). No public branch merge or release. The public draft PR #19 is behind this local source; reconcile on an authorized private repository before publishing private native DSP.
+
+## Consolidation
+- Native Flanger remains the sole production Flanger. Immutable original LFO tables are shared; shape automation calculates two coefficients rather than rebuilding 8192 entries on the audio thread. The unchanged recovered engine is compiled only in the independent reference test. Original notices and updated source hashes retained.
+- Specialized Orbit/Dimension processing and bounded feedback reads, shared interpolated sine lookup and mirrored delay guards. No reduction of voice count or quality setting. Removed unused generic voice storage. Layer-enable snapshots and bounded preallocated chunk scratch; cleared state on reset; existing transition order preserved.
+- Added multi-instance benchmark for actual processor, live automation, ordinary C++ new allocation probe, finite output, zero PDC, and separate wall/thread CPU timing. CI publishes observational timing CSV; functional assertions remain enforced. Corrected native host cancellation fixture to use native controls rather than obsolete generic controls.
+
+## Evidence
+Linux Release, pinned logical CPU, AMD EPYC 9V74 virtualized host, JUCE 8.0.12 from verified Quick4 offline kit. Serial chains of 1/2/4/8 instances, active vocal excerpt, all five layers except automated toggles, 8 voices, 48/96/192 kHz, 64/256 frames. Input excerpt reused as a sample stream at each rate, not resampled. Quick runs: 240 callbacks per configuration; baseline and final CSV and intermediate trials included. Typical median improvement ~10–15%, not universal; 4 instances at 192 kHz/64 remains over capacity. Measurements are not FL Studio CPU percentages. Thread CPU can still be affected by virtualization. Sustained runs total 60 seconds of processed audio, 65,625 callbacks, 623 wall misses, 585 thread CPU misses, 38 wall-only. See release-sustain.csv. Zero ordinary C++ new allocations detected (not a C malloc/aligned allocation audit), finite output, zero reported latency.
+
+Full-stack automated 48 kHz 192,000-frame private vocal render against b9033c7: relative residual -148.085 dB; max absolute difference 5.9604645e-08. No private audio included. Objective numerical regression only, not independent listening. Native Flanger reference output sample-for-sample across 5 rates, randomized controls and resets. 18/18 portable Release tests passed; sanitizer Debug run 17 finished/passed, enhanced-motion timeout (not certified). Actual Linux VST3 linked. Native host test passed five-rate parity, exact native recall and older state migration (older sound not guaranteed). Concurrent editor reopen/close: 24 cycles, 14,699 callbacks, 11 misses, functional pass. Quick4 offscreen audit: 76 real views, 16 physical scale captures, 20 animation frames (13 changes); inspected contact sheets. Native desktop-peer full test failed with X11 BadAtom under Xvfb. No redesign; no native desktop pass claimed.
+
+## Remaining gates
+1. Resolve sustained deadline misses, including at standard rates, and verify long-run performance in physical real-time host with multiple instances and automation. No timing pass claimed.
+2. Complete sanitizer enhanced-motion test; audit aligned/C allocations and external host lifecycle.
+3. Windows VST3 CI, FL Studio install/scan, automation, recall, layer switching, transport, teardown, real desktop editor scaling, independent listening and distribution checks. No Windows binary provided.
+4. Reconcile private source with authorized GitHub branch, maintain draft, do not merge or publish until validated.
+
+## Reproduction
+Reuse the verified offline JUCE 8.0.12 / Quick4 cache; follow root CMakeLists and tests/CMakeLists. Build Release with local JUCE path (no dependency download). Run portable CTest and the SkellFlangMultiBench target with --quick or --sustain and a user-owned stereo interleaved float32 vocal excerpt; pin to an available logical CPU on Linux. Run native host test --native --no-capture, offscreen --audit and --live (see host test source for output arguments). The packaged logs and CSV are observed evidence from this session, not release certification.
