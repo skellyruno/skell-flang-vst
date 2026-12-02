@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "repository": "skellyruno/skell-flang-vst",
+  "quick4_commit": "e805e0724ac71ddf58d048eaf4817a8f5660dc99",
+  "inspected_commit": "029d888a9efc80ddb1653b7d8053ae5d45fb8fdb",
+  "inspected_cmake_blob": "3e68436ef1f046cec079224054278325ad16432e",
+  "mode": "legacy-router",
+  "profile": "skell-flang-vst",
+  "target": "SkellFlangUiSmoke",
+  "option": "SKELLFLANG_BUILD_UI_SMOKE",
+  "juce_tag": "8.0.12",
+  "verification": "preflight-only; native exact-revision checks required"
+}
