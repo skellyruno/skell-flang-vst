@@ -481,6 +481,21 @@ void Engine::flush() noexcept
     d->wetL = d->wetR = d->wet;
     d->clearLine();
 }
+void Engine::flushWithSilentPreroll (std::uint32_t frames) noexcept
+{
+    flush();
+    // After flush all gains equal their targets and the delay line is zero.
+    // Rendering zeros would only move the write cursor and advance each
+    // active voice's phase. Unsigned arithmetic preserves phase wrap exactly.
+    // flush() deliberately preserves w; retain that behavior here too.
+    d->w = static_cast<int> ((static_cast<std::uint64_t> (d->w) + frames)
+                             % static_cast<std::uint64_t> (d->cap));
+    for (int i = 0; i < d->count; ++i)
+    {
+        auto& voice = d->v[static_cast<std::size_t> (i)];
+        voice.phase += static_cast<std::uint32_t> (static_cast<std::uint64_t> (voice.rate) * frames);
+    }
+}
 int Engine::param (int index) const noexcept { return d->p[(std::size_t) index]; }
 void Engine::render (const float* in, float* out, int n) noexcept { d->render (in, out, n); }
 

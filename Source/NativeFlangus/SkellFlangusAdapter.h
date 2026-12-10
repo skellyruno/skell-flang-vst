@@ -23,6 +23,7 @@ public:
  // Changes are audio-thread-owned, caller serializes access. Same-value updates don't reset phase.
  bool setState(const State& s) noexcept {if(!ready||!valid(s))return false;for(int i=0;i<8;++i)if(s[i]!=current[i])engine.setParam(i,s[i]);current=s;return true;}
  void reset() noexcept {if(ready)engine.flush();}
+ void resetWithSilentPreroll(std::uint32_t frames) noexcept {if(ready)engine.flushWithSilentPreroll(frames);}
  bool process(float* left,float* right,int n) noexcept {
   if(!ready||!left||!right||left==right||n<0)return false;
   for(int o=0;o<n;){const int m=std::min(512,n-o);for(int i=0;i<m;++i){scratch[2*i]=clean(left[o+i]);scratch[2*i+1]=clean(right[o+i]);}engine.render(scratch.data(),scratch.data(),m);for(int i=0;i<m;++i){left[o+i]=clean(scratch[2*i]);right[o+i]=clean(scratch[2*i+1]);}o+=m;}return true;

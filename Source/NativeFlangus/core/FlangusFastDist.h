@@ -44,6 +44,8 @@ public:
     void setBlockSize (int frames) noexcept;
     void setDeterministicGainRamp (bool enabled) noexcept; // opt-in sample-rate slew; original is default
     void flush() noexcept; // FL's flush: gains at their targets, LFO phases restarted, delay line cleared
+    // Flush, then advance exactly as if rendering this many silent frames.
+    void flushWithSilentPreroll (std::uint32_t frames) noexcept;
     int param (int index) const noexcept;
     // n ≤ 4096 frames, interleaved; in and out may be the same buffer
     void render (const float* in, float* out, int n) noexcept;
