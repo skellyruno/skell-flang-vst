@@ -1,4 +1,5 @@
 #pragma once
+#include "RateMatchedMotion.h"
 // Skell-Flang DSP: allocation is limited to prepare(), never the sample callback.
 #include <algorithm>
 #include <array>
@@ -10,6 +11,17 @@ namespace skellflang {
 constexpr double pi = 3.14159265358979323846;
 inline float saturate(float x) noexcept {
     return std::isfinite(x) ? std::tanh(std::clamp(x, -8.f, 8.f)) : 0.f;
+}
+// Small recirculated samples dominate the refreshed comb paths. Evaluate the
+// convergent tanh series in double precision through x^9 for |x| <= 1/4;
+// the first omitted term is below 4e-9 there. Preserve the existing library
+// curve for larger signals, nonfinite values, and all legacy saturation.
+inline float feedbackSaturate(float x) noexcept {
+    if(std::abs(x)<=.25f) {
+        const double v=x,z=v*v;
+        return float(v+v*z*(-1./3.+z*(2./15.+z*(-17./315.+z*(62./2835.)))));
+    }
+    return saturate(x);
 }
 // Preserve transparent floating-point wet samples below -0.92 dBFS.
 // Above this threshold, a continuously differentiable safety knee catches
@@ -50,6 +62,7 @@ struct Controls {
     float pitch=220.f, confidence=0.f;
     double bpm=120.0;
     bool sync=false;
+    float motionQuality=0.f; // opt-in, legacy is exactly zero
 };
 // SPEED chooses tempo division. LFO SHAPE must affect waveform only, never rate.
 inline double lfoFrequency(const Controls& p) noexcept {
@@ -59,6 +72,33 @@ inline double lfoFrequency(const Controls& p) noexcept {
     const double bpm=std::clamp(std::isfinite(p.bpm)?p.bpm:120.,20.,400.);
     return (bpm/60.)/divisions[index];
 }
+// Shared immutable sine table for modulation only. Construct in prepare(),
+// not in the callback. Linear interpolation has <= 7.36e-8 absolute error
+// (8192 bins); preserve the original continuous phase and modulation rates.
+class MotionSine final {
+public:
+    static const MotionSine& shared() noexcept {static const MotionSine t;return t;}
+    double sample(double cycles) const noexcept {
+        const double x=cycles*size;
+        const int truncated=int(x);
+        const int i=truncated-int(x<double(truncated));
+        const auto k=unsigned(i)&(size-1u);
+        return values[k]+(x-double(i))*(values[(k+1u)&(size-1u)]-values[k]);
+    }
+    std::array<double,2> sinCos(double cycles) const noexcept {
+        const double x=cycles*size;
+        const int truncated=int(x);
+        const int i=truncated-int(x<double(truncated));
+        const auto k=unsigned(i)&(size-1u),c=(k+size/4u)&(size-1u);
+        const double f=x-double(i);
+        return {values[k]+f*(values[(k+1u)&(size-1u)]-values[k]),
+                values[c]+f*(values[(c+1u)&(size-1u)]-values[c])};
+    }
+private:
+    static constexpr unsigned size=8192u;
+    MotionSine() noexcept {for(unsigned i=0;i<size;++i)values[i]=std::sin(2*pi*double(i)/size);}
+    std::array<double,size> values{};
+};
 // Immutable per-instance equal-power gain table: no audio-thread trigonometry.
 class EqualPowerBlend {
 public:
@@ -84,7 +124,26 @@ class ControlSmoother {
 public:
     void prepare(double rate) noexcept {
         coefficient=float(1.-std::exp(-1./(std::max(8000.,rate)*.004)));
-        initialized=false;
+        initialized=false;blockState=0;
+        qualityStep=float(1./(std::max(8000.,rate)*.02));
+    }
+    // Call once per audio block before nextConstantBlock. The caller must
+    // supply one immutable target for this smoother during that block.
+    void beginConstantBlock() noexcept {blockState=0;}
+    const Controls& nextConstantBlock(const Controls& target) noexcept {
+        if(blockState==2)return state;
+        if(blockState==1){next(target);return state;}
+        const auto before=state;
+        const bool wasInitialized=initialized;
+        next(target);
+        // If a full one-pole step is already a floating-point fixed point,
+        // repeating it with the same target cannot move it on this block.
+        bool fixed=wasInitialized&&before.depth==state.depth&&before.speed==state.speed&&
+            before.delay==state.delay&&before.spread==state.spread&&before.cross==state.cross&&
+            before.feedback==state.feedback&&before.tone==state.tone&&before.motionQuality==state.motionQuality;
+        for(int i=0;i<4;++i)fixed=fixed&&before.extras[i]==state.extras[i];
+        blockState=fixed?2:1;
+        return state;
     }
     Controls next(const Controls& target) noexcept {
         if(!initialized){state=target;initialized=true;}
@@ -95,6 +154,7 @@ public:
         chase(state.delay,target.delay); chase(state.spread,target.spread);
         chase(state.cross,target.cross); chase(state.feedback,target.feedback);
         chase(state.tone,target.tone);
+        state.motionQuality+=std::clamp(bound(target.motionQuality)-state.motionQuality,-qualityStep,qualityStep);
         for(int i=0;i<4;++i)chase(state.extras[i],target.extras[i]);
         state.mode=target.mode;state.order=target.order;
         state.shape=target.shape;state.root=target.root;state.scale=target.scale;
@@ -104,40 +164,54 @@ public:
     }
 private:
     Controls state{};
-    float coefficient=.004f;
+    float coefficient=.004f,qualityStep=.001f;
     bool initialized=false;
+    int blockState=0;
 };
 
 class Delay {
 public:
     void prepare(double rate, double seconds) {
-        data.assign(static_cast<size_t>(std::ceil(rate*seconds)) + 12u, 0.f); head=0;
+        capacity=static_cast<int>(std::ceil(rate*seconds))+12;
+        // Three mirrored samples immediately before the logical ring let
+        // all four interpolation taps be read contiguously, including wrap.
+        data.assign(size_t(capacity)+3u,0.f);head=written=0;
     }
     float read(double samples) const noexcept {
-        if(data.empty()) return 0;
-        const double d=std::clamp(std::isfinite(samples)?samples:3.0, 3.0, double(data.size()-4));
-        const int idx=int(d); const float t=float(d-idx);
-        const float a=at(idx-1), b=at(idx), c=at(idx+1), e=at(idx+2);
-        const float m0=.5f*(c-a), m1=.5f*(e-b);
-        const float t2=t*t, t3=t2*t;
+        if(capacity==0)return 0.f;
+        const double d=std::clamp(std::isfinite(samples)?samples:3.0,3.0,double(capacity-4));
+        const int idx=int(d);const float t=float(d-idx);
+        float a,b,c,e;
+        if(idx+2<=written){
+            int first=head-idx+1;if(first<0)first+=capacity;
+            const float* q=data.data()+3+first;
+            a=q[0];b=q[-1];c=q[-2];e=q[-3];
+        }else{
+            a=at(idx-1);b=at(idx);c=at(idx+1);e=at(idx+2);
+        }
+        const float m0=.5f*(c-a),m1=.5f*(e-b);
+        const float t2=t*t,t3=t2*t;
         return (2*t3-3*t2+1)*b+(t3-2*t2+t)*m0+(-2*t3+3*t2)*c+(t3-t2)*m1;
     }
     void write(float x) noexcept {
-        if(data.empty()) return;
-        data[head]=std::isfinite(x)?std::clamp(x,-2.f,2.f):0.f;
-        if(++head==data.size())head=0;
+        if(capacity==0)return;
+        const float v=std::isfinite(x)?std::clamp(x,-2.f,2.f):0.f;
+        data[size_t(head)+3u]=v;
+        if(head>=capacity-3)data[size_t(head-(capacity-3))]=v;
+        if(++head==capacity)head=0;
+        if(written<capacity)++written;
     }
-    void clear() noexcept { std::fill(data.begin(),data.end(),0.f);head=0; }
+    // Invalidate old storage in O(1); mirrored samples are not read until
+    // their corresponding logical samples have been written again.
+    void clear() noexcept {head=written=0;}
 private:
     float at(int lag) const noexcept {
-        // The read lag is always in [2, size-2]. It can wrap at most once,
-        // so avoid a costly integer division/modulo in every interpolated tap.
-        int index=int(head)-lag;
-        if(index<0)index+=int(data.size());
-        return data[size_t(index)];
+        if(lag>written)return 0.f;
+        int index=head-lag;if(index<0)index+=capacity;
+        return data[size_t(index)+3u];
     }
     std::vector<float> data;
-    size_t head=0;
+    int capacity=0,head=0,written=0;
 };
 class PitchTracker {
 public:
@@ -229,35 +303,65 @@ class EngineBank {
             lagAlpha=1.-std::exp(-1./(std::max(8000.,sr)*.0035));
             fbAlpha=float(1.-std::exp(-1./(std::max(8000.,sr)*.008)));
         }
-        float tap(int ch,float input,double delaySamples,const Controls& p,
-                  bool transparentInput=false) noexcept {
-            // 3.5 ms one-pole slew prevents fractional-delay zippering on
-            // sudden automation while preserving normal chorus/flanger motion.
+        void reset() noexcept {
+            for(auto& d:delay)d.clear();
+            for(int ch=0;ch<2;++ch){
+                low[ch]=dcx[ch]=dcy[ch]=air[ch]=fb[ch]=0.f;
+                lag[ch]=0.;lagReady[ch]=false;
+            }
+        }
+        // Hot stereo voice path. The modern clean-feedback route has no
+        // legacy tanh branch and receives already bounded per-frame controls.
+        template<bool Clean>
+#if defined(_MSC_VER)
+        __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+        __attribute__((always_inline)) inline
+#else
+        inline
+#endif
+        float tapPrepared(int ch,float input,double delaySamples,float coefficient,
+                          float feedbackGoal,float dcPole,float transparentInput=1.f) noexcept {
             const double goal=std::isfinite(delaySamples)?std::max(3.,delaySamples):3.;
             if(!lagReady[ch]){lag[ch]=goal;lagReady[ch]=true;}
             else lag[ch]+=lagAlpha*(goal-lag[ch]);
             const float d=delay[ch].read(lag[ch]);
-            const float hp=d-dcx[ch]+.995f*dcy[ch];
+            const float hp=d-dcx[ch]+dcPole*dcy[ch];
             dcx[ch]=d;dcy[ch]=hp;
-            low[ch]+=(.035f+.86f*bound(p.tone))*(hp-low[ch]);
-            // Feedback automation is independent of tap-time smoothing.
-            fb[ch]+=(bound(p.feedback,-.9f,.9f)-fb[ch])*fbAlpha;
-            // The old chorus/flanger path tanh-processed the whole input on
-            // every pass, producing audible harmonics even with feedback=0.
-            // Saturate only recirculated feedback for the refreshed engines.
-            // Keep the legacy path exact for Orbit and restored older modes.
-            const float send=transparentInput
-                ? input+saturate(low[ch]*fb[ch])
-                : saturate(input+low[ch]*fb[ch]);
+            low[ch]+=coefficient*(hp-low[ch]);
+            fb[ch]+=(feedbackGoal-fb[ch])*fbAlpha;
+            const float feedback=low[ch]*fb[ch];
+            float send;
+            if constexpr(Clean)send=input+feedbackSaturate(feedback);
+            else if(transparentInput>=1.f)send=input+feedbackSaturate(feedback);
+            else if(transparentInput<=0.f)send=saturate(input+feedback);
+            else {
+                const float old=saturate(input+feedback);
+                send=old+transparentInput*(input+saturate(feedback)-old);
+            }
             delay[ch].write(send);
             return d;
+        }
+        float tap(int ch,float input,double delaySamples,const Controls& p,
+                  float transparentInput=0.f,float toneOverride=-1.f,float dcPole=.995f) noexcept {
+            const float coefficient=toneOverride>=0.f?toneOverride:(.035f+.86f*bound(p.tone));
+            return tapPrepared<false>(ch,input,delaySamples,coefficient,bound(p.feedback,-.9f,.9f),dcPole,transparentInput);
         }
     };
     struct Grain {bool active=false;int age=0,duration=1,voice=0;double start=0;};
 public:
     void prepare(double sampleRate) {
-        sr=std::max(8000.0,sampleRate);
-        for(auto& mode:voices)for(auto& v:mode)v.prepare(sr);
+        sr=std::max(8000.0,sampleRate);rateMatched.prepare(sr);motionSine=&MotionSine::shared();
+        for(std::size_t mode=0;mode<voices.size();++mode)
+            if(mode!=0&&mode!=6
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+               &&mode!=1
+#endif
+            ) {
+                // Vowel uses one voice; Reverse owns separate grain buffers.
+                const size_t count=mode==2?1u:mode==3?0u:voices[mode].size();
+                for(size_t i=0;i<count;++i)voices[mode][i].prepare(sr);
+            }
         for(auto& d:reverse)d.prepare(sr,1.5);
         for(size_t i=0;i<reverseWindow.size();++i){
             const double t=double(i)/double(reverseWindow.size()-1u);
@@ -266,16 +370,66 @@ public:
         keyCacheRoot=-1;keyCacheScale=-1;cachedSpread=-1.;
         tunedRatio=1.;
         for(auto& pair:formants)for(auto& f:pair)f={};
-        grains={};phase.fill(0);voicePhase.fill(0);tunedDelay.fill(0);samples.fill(0);grainClock=0;rng=0xFA11B00Du;
+        grains={};lfoCache={};phase.fill(0);continuousPhase.fill(0);flangerEnvelope=0.f;tunedDelay.fill(0);samples.fill(0);grainClock=0;rng=0xFA11B00Du;
+    }
+    // Clear a dormant mode only when it is reactivated, after its old
+    // layer fade has finished. Never allocate or reset a still-audible voice.
+    void resetMode(int mode) noexcept {
+        if(mode<0||mode>7||mode==0||mode==6)return;
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+        if(mode==1)return;
+#endif
+        for(auto& v:voices[size_t(mode)])v.reset();
+        phase[mode]=continuousPhase[mode]=0.;samples[mode]=0;lfoCache[mode]={};
+        if(mode==1)flangerEnvelope=0.f;
+        if(mode==2)for(auto& pair:formants)for(auto& f:pair)f={};
+        if(mode==3){for(auto& line:reverse)line.clear();grains={};grainClock=0;rng=0xFA11B00Du;}
+        if(mode==5){tunedDelay.fill(0);keyCacheRoot=keyCacheScale=-1;cachedSpread=-1.;tunedRatio=1.;}
     }
     std::array<float,2> process(int which,float l,float r,const Controls& p) noexcept {
-        const int mode=std::clamp(which,0,7);
+        // Compile the two production generic engines independently so the
+        // compiler can eliminate dormant-mode branches and hoist constants.
+        if(which==4)return processMode<4>(which,l,r,p);
+        if(which==7)return processMode<7>(which,l,r,p);
+        return processMode<-1>(which,l,r,p);
+    }
+    template<int Mode>
+    std::array<float,2> processMode(int which,float l,float r,const Controls& p) noexcept {
+        const int mode=Mode>=0?Mode:std::clamp(which,0,7);
+        // Slot 6 is owned exclusively by the native full-mix engine.
+        if(mode==0||mode==6)return {0.f,0.f};
+#if defined(SKELLFLANG_NATIVE_FLANGER)
+        if(mode==1)return {0.f,0.f};
+#endif
         const int n=std::clamp(p.order,1,8);
-        const double hz=lfoFrequency(p);
+        auto& cache=lfoCache[std::size_t(mode)];
+        if(!cache.valid||cache.speed!=p.speed||cache.sync!=p.sync||(p.sync&&cache.bpm!=p.bpm)) {
+            cache.speed=p.speed;cache.sync=p.sync;cache.bpm=p.bpm;
+            cache.hz=lfoFrequency(p);cache.valid=true;
+        }
+        const double hz=cache.hz;
         const double step=std::min((mode==4?hz*(.5+.9*bound(p.extras[3])):hz)/sr,.2);
         const double cycle=phase[mode];
         phase[mode]+=step;
         if(phase[mode]>=1)phase[mode]-=1;
+        // Rational secondary rates .41, 1.71, .52 and .58 all repeat
+        // exactly over 100 primary cycles; no fractional-rate wrap jump.
+        const double continuous=continuousPhase[mode];
+        continuousPhase[mode]+=step;
+        if(continuousPhase[mode]>=100.)continuousPhase[mode]-=100.;
+        const float quality=bound(p.motionQuality);
+        const auto wave=[&](double ratio,double offset) noexcept {
+            if(quality>=1.f)return motionSine->sample(continuous*ratio+offset);
+            const double old=motionSine->sample(cycle*ratio+offset);
+            if(quality<=0.f)return old;
+            const double modern=motionSine->sample(continuous*ratio+offset);
+            return old+quality*(modern-old);
+        };
+        if(mode==1) {
+            const float env=std::min(1.f,.5f*(std::abs(l)+std::abs(r)));
+            const float coefficient=float(1./(1.+sr*(env>flangerEnvelope?.008:.080)));
+            flangerEnvelope+=coefficient*(env-flangerEnvelope);
+        }
         ++samples[mode];
         auto mod=[&](double offset) {
             const double q=cycle+offset-std::floor(cycle+offset);
@@ -288,6 +442,13 @@ public:
             }
         };
         float outL=0,outR=0;
+        // Optional Hyper/Vintage-inspired refinements: one set of matched
+        // coefficients per frame, not per voice; preserve legacy q=0 exactly.
+        const bool matched=quality>0.f&&(mode==1||mode==7);
+        const float feedbackTone=mode==1?bound(p.tone+(p.extras[1]-.5f)*.40f):bound(p.tone);
+        const float matchedTone=matched?rateMatched.coefficient(.035f+.86f*feedbackTone,quality):-1.f;
+        const float matchedDc=matched?rateMatched.dc(quality):.995f;
+        const float matchedDimensionTone=mode==7?rateMatched.coefficient(.12f+.75f*bound(p.extras[2]),quality):0.f;
         if(mode==3)return processReverse(l,r,p,n);
         if(mode==2) {
             // Five original, approximate vowel resonances. No third-party phonetic table.
@@ -358,102 +519,111 @@ public:
             }
             return {saturate(outL/n),saturate(outR/n)};
         }
+        const float instant=mode==1?std::min(1.f,.5f*(std::abs(l)+std::abs(r))):0.f;
+        const float env=quality<=0.f?instant:instant+quality*(flangerEnvelope-instant);
+        const float travel=.25f+1.45f*bound(p.extras[0]);
+        const float baseMs=.16f+3.4f*bound(p.delay)+1.8f*bound(p.extras[2]);
+        const float sweepMs=(.12f+3.9f*bound(p.depth))*travel;
+        const float follow=1.8f*env*bound(p.extras[3]);
+        Controls coloured=p;
+        coloured.tone=bound(p.tone+(p.extras[1]-.5f)*.40f);
+        const float cleanTone=matchedTone>=0.f?matchedTone:.035f+.86f*bound(p.tone);
+        const float feedbackGoal=bound(p.feedback,-.9f,.9f);
+        const double dimensionBase=11.+18.*bound(p.delay);
+        const double dimensionMotion=(.18+1.8*bound(p.depth))*(.6+.4*bound(p.extras[0]));
         for(int i=0;i<n;++i) {
             auto& v=voices[size_t(mode)][size_t(i)];
-            if(mode==0) { // CHORUS: decorrelated dual-channel multi-voice detuning
-                const float location=n>1 ? float(i)*2.f/float(n-1)-1.f : 0.f;
-                voicePhase[size_t(i)]+=step*(1.+.055*bound(p.extras[0])*location);
-                if(voicePhase[size_t(i)]>=1.)voicePhase[size_t(i)]-=1.;
-                const double phaseOffset=double(i)*.173;
-                const double leftWave=std::sin(2*pi*(voicePhase[size_t(i)]+phaseOffset));
-                const double rightWave=std::sin(2*pi*(voicePhase[size_t(i)]+phaseOffset+
-                                  .14+.28*bound(p.extras[1])));
-                const double baseMs=9.+15.*bound(p.delay);
-                const double depthMs=(.5+3.2*bound(p.depth))*(.60+.40*bound(p.extras[0]));
-                const double spreadMs=1.8*bound(p.spread)*location;
-                // ENSEMBLE was displayed as a macro but did not affect this
-                // revised chorus engine. A slow secondary wave now provides
-                // subtle staggered movement without changing the main detune.
-                const double ensemble=.65*bound(p.extras[3])*
-                    std::sin(2*pi*(cycle*.41+double(i)/std::max(1,n)));
-                const double dL=sr*.001*(baseMs+depthMs*leftWave+spreadMs+ensemble);
-                const double dR=sr*.001*(baseMs+depthMs*rightWave-spreadMs-ensemble);
-                const float dl=v.tap(0,l,dL,p,true),dr=v.tap(1,r,dR,p,true);
-                const float smoothing=.30f+.60f*(1.f-bound(p.extras[2]));
-                v.air[0]+=smoothing*(dl-v.air[0]);
-                v.air[1]+=smoothing*(dr-v.air[1]);
-                const float pan=location*bound(p.spread)*bound(p.extras[1])*.28f;
-                outL+=v.air[0]*(1.f-pan);
-                outR+=v.air[1]*(1.f+pan);
-            } else if(mode==1) { // FLANGER: short comb with controllable stereo phase
-                const float env=std::min(1.f,.5f*(std::abs(l)+std::abs(r)));
-                const float travel=.25f+1.45f*bound(p.extras[0]);
+            if(mode==1) { // FLANGER: short comb with controllable stereo phase
                 const float phaseOffset=float(i)*bound(p.spread)/float(n);
                 const float a=mod(phaseOffset);
                 const float b=mod(phaseOffset+.04f+.35f*bound(p.spread));
-                const float baseMs=.16f+3.4f*bound(p.delay)+1.8f*bound(p.extras[2]);
-                const float sweepMs=(.12f+3.9f*bound(p.depth))*travel;
-                const float follow=1.8f*env*bound(p.extras[3]);
                 const double dL=sr*.001*(baseMs+.5f*sweepMs*(1.f+a)+follow);
                 const double dR=sr*.001*(baseMs+.5f*sweepMs*(1.f+b)+follow);
-                Controls coloured=p;
-                coloured.tone=bound(p.tone+(p.extras[1]-.5f)*.40f);
-                outL+=v.tap(0,l,dL,coloured,true);
-                outR+=v.tap(1,r,dR,coloured,true);
-            } else if(mode==6) { // FLANGUS: two motion rates over an ensemble of comb delays
-                const float location=n>1 ? float(i)/float(n-1) : .5f;
-                const double offset=double(i)*bound(p.spread)/std::max(1,n);
-                const double slowL=std::sin(2*pi*(cycle+offset));
-                const double slowR=std::sin(2*pi*(cycle+offset+.15+.18*bound(p.extras[1])));
-                const double fastL=std::sin(2*pi*(cycle*1.71+offset*.71));
-                const double fastR=std::sin(2*pi*(cycle*1.71+offset*.71+.19));
-                const double base=3.+12.*bound(p.delay)+4.*location*bound(p.spread);
-                const double travel=(.5+4.*bound(p.depth))*(.45+.55*bound(p.extras[0]));
-                const double jet=(.2+2.2*bound(p.extras[2]))*bound(p.depth);
-                Controls coloured=p;
-                coloured.tone=bound(p.tone+.24f*(bound(p.extras[3])-.5f));
-                // Keep the hybrid from collapsing into an almost-zero delay
-                // on depth/jet extremes; avoids abrupt, brittle comb spikes.
-                const double dl=std::max(1.2,base+travel*slowL+jet*fastL);
-                const double dr=std::max(1.2,base+travel*slowR+jet*fastR);
-                outL+=v.tap(0,l,sr*.001*dl,coloured,true);
-                outR+=v.tap(1,r,sr*.001*dr,coloured,true);
+                outL+=v.tap(0,l,dL,coloured,true,matchedTone,matchedDc);
+                outR+=v.tap(1,r,dR,coloured,true,matchedTone,matchedDc);
             } else if(mode==7) { // DIMENSION: slow short-delay stereo doubling
                 const float location=n>1 ? float(i)/float(n-1) : .5f;
                 const double offset=double(i)/double(n);
-                const double waveL=std::sin(2*pi*(cycle*.52+offset));
-                const double waveR=std::sin(2*pi*(cycle*.58+offset+.33));
-                const double base=11.+18.*bound(p.delay);
-                const double motion=(.18+1.8*bound(p.depth))*(.6+.4*bound(p.extras[0]));
+                const double waveL=wave(.52,offset);
+                const double waveR=quality<=0.f?motionSine->sample(cycle*.58+offset+.33):wave(.58,offset+.33);
+                const double base=dimensionBase;
+                const double motion=dimensionMotion;
                 const double separation=5.*bound(p.spread)*location*bound(p.extras[1]);
-                const float dl=v.tap(0,l,sr*.001*(base+motion*waveL+separation),p,true);
-                const float dr=v.tap(1,r,sr*.001*(base+motion*waveR-separation),p,true);
-                const float tone=.12f+.75f*bound(p.extras[2]);
+                const float dl=v.tapPrepared<true>(0,l,sr*.001*(base+motion*waveL+separation),cleanTone,feedbackGoal,matchedDc);
+                const float dr=v.tapPrepared<true>(1,r,sr*.001*(base+motion*waveR-separation),cleanTone,feedbackGoal,matchedDc);
+                const float tone=matchedDimensionTone;
                 v.air[0]+=tone*(dl-v.air[0]);
                 v.air[1]+=tone*(dr-v.air[1]);
                 const float pan=(location-.5f)*bound(p.extras[3])*.55f;
-                outL+=v.air[0]*(1.f-pan);
-                outR+=v.air[1]*(1.f+pan);
+                const float move=quality<=0.f?0.f:.23f*bound(p.extras[3])*bound(p.depth)*float(wave(.17,offset));
+                const auto gains=movingPan(pan,move,quality);
+                outL+=v.air[0]*gains[0];
+                outR+=v.air[1]*gains[1];
             } else { // ORBIT: amplitude / ITD / air-distance approximation.
-                const float angle=float(2*pi*(cycle+double(i)/n*p.spread));
-                const float x=std::cos(angle),y=std::sin(angle)*(1.f-.6f*bound(p.extras[1]));
+                // Keep the approved legacy geometry exactly at quality=0.
                 const float radius=.25f+.75f*bound(p.extras[0]);
-                const double d=sr*.001*(3.+6.*radius);
-                const double itd=sr*.001*(.2+.9*bound(p.cross))*radius*x;
+                double d=0.,itd=0.;
+                float gainL=0.f,gainR=0.f,coeff=0.f,coeffR=0.f,distanceGain=0.f;
+                if(quality<1.f) {
+                    const float angle=float(2*pi*(cycle+double(i)/n*p.spread));
+                    const float x=std::cos(angle),y=std::sin(angle)*(1.f-.6f*bound(p.extras[1]));
+                    d=sr*.001*(3.+6.*radius);
+                    itd=sr*.001*(.2+.9*bound(p.cross))*radius*x;
+                    gainL=1-.45f*x;gainR=1+.45f*x;
+                    coeff=.15f+.7f*(1-bound(p.extras[2])*.6f);
+                    distanceGain=.9f+.1f*y;coeffR=coeff;
+                }
+                if(quality>0.f) {
+                    // Cluster the orbiting voices rather than distribute an
+                    // entire ring: otherwise high Order cancels pan motion.
+                    const double location=n>1?double(i)/double(n-1)-.5:0.;
+                    const auto motion=motionSine->sinCos(cycle+location*.16*bound(p.spread));
+                    const float side=float(motion[1]),front=float(motion[0])*(1.f-.6f*bound(p.extras[1]));
+                    const float depth=bound(p.depth);
+                    // Finite-slope eased depth: stronger movement at ordinary
+                    // factory settings, exactly zero at zero depth.
+                    const float pan=.98f*side*(1.f-(1.f-depth)*(1.f-depth)*(1.f-depth)*(1.f-depth));
+                    const float newL=std::sqrt(1.f-pan),newR=std::sqrt(1.f+pan);
+                    // Interaural delay plus gently changing distance (Doppler).
+                    const double centre=sr*.001*(3.+6.*radius+6.*bound(p.delay)-2.0*radius*depth*front);
+                    const double ear=sr*.001*(.12+.54*bound(p.cross))*radius*depth*side;
+                    // Far ear and rear hemisphere lose high frequencies.
+                    const float shadow=bound(p.extras[2])*depth;
+                    const auto air=[&](float farEar) noexcept {
+                        const float cut=16000.f/(1.f+shadow*(2.4f*(1.f-front)*.5f+2.2f*farEar));
+                        const double omega=2*pi*cut/sr;
+                        return float(omega/(1.+omega));
+                    };
+                    const float newDistance=.9f+.1f*radius*depth*front;
+                    const float newCoeffR=air(std::max(0.f,-side)),newCoeff=air(std::max(0.f,side));
+                    if(quality>=1.f) {
+                        d=centre;itd=ear;gainL=newL;gainR=newR;
+                        coeffR=newCoeffR;coeff=newCoeff;distanceGain=newDistance;
+                    } else {
+                        d+=quality*(centre-d);itd+=quality*(ear-itd);
+                        gainL+=quality*(newL-gainL);gainR+=quality*(newR-gainR);
+                        coeffR+=quality*(newCoeffR-coeffR);coeff+=quality*(newCoeff-coeff);
+                        distanceGain+=quality*(newDistance-distanceGain);
+                    }
+                }
                 // Keep each source channel independent. Summing L+R before
                 // orbiting erased anti-phase stereo and could go completely silent.
-                const float a=v.tap(0,l,d+itd,p)*(1-.45f*x);
-                const float b=v.tap(1,r,d-itd,p)*(1+.45f*x);
-                const float coeff=.15f+.7f*(1-bound(p.extras[2])*.6f);
-                v.air[0]+=coeff*(a-v.air[0]);v.air[1]+=coeff*(b-v.air[1]);
-                outL+=v.air[0]*(.9f+.1f*y);outR+=v.air[1]*(.9f+.1f*y);
+                const float a=(quality>=1.f?v.tapPrepared<true>(0,l,d+itd,cleanTone,feedbackGoal,.995f):v.tap(0,l,d+itd,p,quality))*gainL;
+                const float b=(quality>=1.f?v.tapPrepared<true>(1,r,d-itd,cleanTone,feedbackGoal,.995f):v.tap(1,r,d-itd,p,quality))*gainR;
+                v.air[0]+=coeff*(a-v.air[0]);v.air[1]+=coeffR*(b-v.air[1]);
+                outL+=v.air[0]*distanceGain;outR+=v.air[1]*distanceGain;
             }
         }
         // Only the four current non-Orbit delay modes use the cleaner knee.
         // Orbit's previously approved sound and old saved modes stay unchanged.
-        return mode==4
-            ? std::array<float,2>{saturate(outL/n),saturate(outR/n)}
-            : std::array<float,2>{transparentWet(outL/n),transparentWet(outR/n)};
+        if(mode==4) {
+            const float l=outL/n,r=outR/n;
+            if(quality<=0.f)return {saturate(l),saturate(r)};
+            if(quality>=1.f)return {transparentWet(l),transparentWet(r)};
+            const float a=saturate(l),b=saturate(r);
+            return {a+quality*(transparentWet(l)-a),b+quality*(transparentWet(r)-b)};
+        }
+        return {transparentWet(outL/n),transparentWet(outR/n)};
     }
 private:
     unsigned random() noexcept{rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;}
@@ -497,6 +667,8 @@ private:
         return {saturate(a),saturate(b)};
     }
     double sr=48000;
+    RateMatchedPole rateMatched;
+    const MotionSine* motionSine=&MotionSine::shared();
     std::array<std::array<Voice,8>,8> voices{};
     std::array<Delay,2> reverse{};
     std::array<std::array<Biquad,5>,2> formants{};
@@ -505,8 +677,11 @@ private:
     std::array<double,8> keyFrequencies{};
     double cachedSpread=-1.,tunedRatio=1.;
     int keyCacheRoot=-1,keyCacheScale=-1;
-    std::array<double,8> phase{};
-    std::array<double,8> voicePhase{},tunedDelay{};
+    struct LfoCache {float speed=0.f;bool sync=false,valid=false;double bpm=0.,hz=0.;};
+    std::array<LfoCache,8> lfoCache{};
+    std::array<double,8> phase{},continuousPhase{};
+    float flangerEnvelope=0.f;
+    std::array<double,8> tunedDelay{};
     std::array<unsigned,8> samples{};
     int grainClock=0;uint32_t rng=0xFA11B00Du;
 };

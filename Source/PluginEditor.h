@@ -17,9 +17,11 @@ public:
     juce::Colour secondary=juce::Colour::fromRGB(143,169,164);
     juce::Colour outline=juce::Colour::fromRGB(33,54,51);
     juce::Colour recess=juce::Colour::fromRGB(8,17,19);
+    juce::Slider::SliderLayout getSliderLayout(juce::Slider&) override;
     void drawLinearSlider(juce::Graphics&,int,int,int,int,float,float,float,
                           const juce::Slider::SliderStyle,juce::Slider&) override;
     void drawRotarySlider(juce::Graphics&,int,int,int,int,float,float,float,juce::Slider&) override;
+    void drawLabel(juce::Graphics&,juce::Label&) override;
     void drawButtonBackground(juce::Graphics&,juce::Button&,const juce::Colour&,
                               bool,bool) override;
     void drawButtonText(juce::Graphics&,juce::TextButton&,bool,bool) override;
@@ -35,6 +37,21 @@ public:
         const juce::Drawable*,const juce::Colour*) override;
     void getIdealPopupMenuItemSize(const juce::String&,bool,int,int&,int&) override;
 };
+class FlangEffectTab final : public juce::TextButton {
+public:
+    int gestureClicks() const noexcept {return clicks;}
+    void mouseUp(const juce::MouseEvent& event) override {
+        clicks=event.getNumberOfClicks();
+        juce::TextButton::mouseUp(event);
+        clicks=1;
+    }
+    void invokeGesture(int count) {
+        clicks=count;if(onClick)onClick();clicks=1;
+    }
+private:
+    int clicks=1;
+};
+
 class SkellFlangAudioProcessorEditor final : public juce::AudioProcessorEditor,
                                               private juce::Timer {
 public:
@@ -46,8 +63,23 @@ private:
     void timerCallback() override;
     void updateMode();
     void updateMacroSelection();
+    void bindClassicMacros(bool);
+    void chooseClassicFile(bool);
+    void applyClassicSettings(const skellflang::classicchorus::State&);
+    bool shownChorus=false,shownChorusUnavailable=false,shownFlanger=false;
+    void chooseFlangerFile(bool);
+    void applyFlangerSettings(const skellflang::NativeFlangerPath::State&);
+    std::unique_ptr<juce::FileChooser> classicFileChooser;
     void updateEditChevronBounds();
     void markPresetCustom();
+#if defined(SKELLFLANG_RAW_ENGINE)
+    void bindRawControls(bool);
+    void applyRawSettings(const skellflang::rawsettings::State&);
+    void openRawEntry();
+    void chooseRawFile(bool,bool);
+    bool shownRaw=false,shownRawUnavailable=false;
+    std::unique_ptr<juce::FileChooser> rawFileChooser;
+#endif
 
     SkellFlangAudioProcessor& processor;
     FlangLookAndFeel skin;
@@ -68,7 +100,10 @@ private:
     juce::TextButton editNext{""};
     int selectedMacro=0;
     std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>,7> knobLinks;
-    std::array<juce::TextButton,5> tabs;
+    std::array<FlangEffectTab,5> tabs;
+    std::array<bool,5> beforeTabClick{};
+    int lastClickedTab=-1;
+    bool haveClickSnapshot=false;
     std::array<bool,5> shownLayers{{}};
     juce::ComboBox shape;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> shapeLink;
@@ -76,6 +111,10 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerLink,syncLink;
     juce::TextButton preset{"INIT"}, settings{""}, skull{""};
     float headerLevel=0.f;
+    double lastMeterTick=0.;
+    std::array<float,64> scopeFrame{};
+    int shownCpuTenths=-1,shownBpmTenths=-1,shownPitchTenths=-1;
+    bool shownPower=true;
     int theme=0;
     int shownMode=-1;
     int shownTheme=-1;
