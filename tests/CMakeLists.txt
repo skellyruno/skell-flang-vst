@@ -196,3 +196,17 @@ add_test(NAME flang-native-flanger COMMAND flang-native-flanger)
 add_executable(flang-motion-sine test_motion_sine.cpp)
 target_compile_features(flang-motion-sine PRIVATE cxx_std_17)
 add_test(NAME flang-motion-sine COMMAND flang-motion-sine)
+
+# The shared historical adapter has an opt-in exact silent-preroll extension.
+# Test the actual historical source selected by Skell Preset, not FlangusRT.cpp.
+if(TARGET flang-raw-path AND SKELLY_FLANGUS_SOURCE_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/../Source/NativeFlangus")
+  add_executable(flang-silent-preroll test_flangus_silent_preroll.cpp "${SKELLY_FLANGUS_SOURCE_DIR}/Flangus.cpp")
+  target_include_directories(flang-silent-preroll PRIVATE "${SKELLY_FLANGUS_SOURCE_DIR}")
+  target_compile_features(flang-silent-preroll PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(flang-silent-preroll PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+  elseif(MSVC)
+    target_compile_options(flang-silent-preroll PRIVATE /fp:strict)
+  endif()
+  add_test(NAME flang-silent-preroll COMMAND flang-silent-preroll)
+endif()
